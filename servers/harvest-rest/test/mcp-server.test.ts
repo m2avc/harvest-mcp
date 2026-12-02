@@ -79,6 +79,22 @@ describe("harvest-rest MCP server", () => {
     }
   });
 
+  it("blocks create_estimate_message send when DANGEROUS_SEND is unset", async () => {
+    const { mcpClient, server } = await connectHarvestRest(recordingFetch([]));
+    try {
+      const blockedSend = await mcpClient.callTool({
+        name: "create_estimate_message",
+        arguments: { estimate_id: 10, event_type: "send" },
+      });
+      assert.equal(blockedSend.isError, true);
+      const blockedText = JSON.stringify(blockedSend.content);
+      assert.match(blockedText, /DANGEROUS_SEND/);
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
+  });
+
   it("creates a payment without rewriting notes", async () => {
     const recorded: Array<{ url: string; bodyJson: unknown }> = [];
     const { mcpClient, server } = await connectHarvestRest(recordingFetch(recorded));

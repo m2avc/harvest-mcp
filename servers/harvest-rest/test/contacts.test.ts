@@ -40,6 +40,12 @@ describe("REST tool catalog", () => {
       "create_invoice_item_category",
       "list_estimates",
       "get_estimate",
+      "create_estimate",
+      "update_estimate",
+      "delete_estimate",
+      "list_estimate_messages",
+      "create_estimate_message",
+      "delete_estimate_message",
       "update_project_user_assignment",
     ]);
   });

@@ -2,7 +2,26 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { bindRequestSignal, errorToolResult, jsonToolResult, type HarvestClient } from "./harvest-client.js";
 import { listContacts, listContactsInputSchema } from "./tools/contacts.js";
-import { getEstimate, getEstimateInputSchema, listEstimates, listEstimatesInputSchema } from "./tools/estimates.js";
+import {
+  createEstimate,
+  createEstimateInputSchema,
+  deleteEstimate,
+  deleteEstimateInputSchema,
+  getEstimate,
+  getEstimateInputSchema,
+  listEstimates,
+  listEstimatesInputSchema,
+  updateEstimate,
+  updateEstimateInputSchema,
+} from "./tools/estimates.js";
+import {
+  createEstimateMessage,
+  createEstimateMessageInputSchema,
+  deleteEstimateMessage,
+  deleteEstimateMessageInputSchema,
+  listEstimateMessages,
+  listEstimateMessagesInputSchema,
+} from "./tools/estimate-messages.js";
 import {
   createInvoiceMessage,
   createInvoiceMessageInputSchema,
@@ -74,6 +93,12 @@ export const REST_TOOL_NAMES = [
   "create_invoice_item_category",
   "list_estimates",
   "get_estimate",
+  "create_estimate",
+  "update_estimate",
+  "delete_estimate",
+  "list_estimate_messages",
+  "create_estimate_message",
+  "delete_estimate_message",
   "update_project_user_assignment",
 ] as const;
 
@@ -93,7 +118,8 @@ function toolClient(client: HarvestClient, extra: { signal: AbortSignal }): Harv
 
 /**
  * Registers Harvest REST v2 tools that the official remote MCP does not expose.
- * Invoice + rates + invoice item categories + read-only estimates. Do not add a second stdio server.
+ * Invoice + rates + invoice item categories + estimates (including write/messages).
+ * Do not add a second stdio server.
  */
 export function registerHarvestRestTools(server: McpServer, client: HarvestClient): void {
   server.registerTool(
@@ -308,7 +334,7 @@ export function registerHarvestRestTools(server: McpServer, client: HarvestClien
     {
       title: "List estimates",
       description:
-        "GET /v2/estimates. Official remote MCP has no estimates tools. Filter with client_id, state (draft|sent|accepted|declined), from, to, updated_since. Read-only.",
+        "GET /v2/estimates. Official remote MCP has no estimates tools. Filter with client_id, state (draft|sent|accepted|declined), from, to, updated_since.",
       inputSchema: listEstimatesInputSchema,
     },
     async (args, extra) => runTool(() => listEstimates(toolClient(client, extra), args)),
@@ -323,6 +349,73 @@ export function registerHarvestRestTools(server: McpServer, client: HarvestClien
       inputSchema: getEstimateInputSchema,
     },
     async (args, extra) => runTool(() => getEstimate(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "create_estimate",
+    {
+      title: "Create estimate",
+      description:
+        "POST /v2/estimates. Creates a draft estimate. client_id is required. Optional header fields: number, purchase_order, tax, tax2, discount, subject, notes, currency, issue_date. Optional line_items[] require kind and unit_price (description, quantity, taxed, taxed2 optional). Does not send the estimate. Official remote MCP has no estimates tools.",
+      inputSchema: createEstimateInputSchema,
+    },
+    async (args, extra) => runTool(() => createEstimate(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "update_estimate",
+    {
+      title: "Update estimate",
+      description:
+        "PATCH /v2/estimates/{ESTIMATE_ID}. Update estimate header fields and line items. Create a line item by omitting id; update by sending id; delete with id + _destroy=true. Omitted fields are left unchanged. Official remote MCP has no estimates tools.",
+      inputSchema: updateEstimateInputSchema,
+    },
+    async (args, extra) => runTool(() => updateEstimate(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "delete_estimate",
+    {
+      title: "Delete estimate",
+      description:
+        "DELETE /v2/estimates/{ESTIMATE_ID}. Permanently deletes the estimate. Requires confirm=true after explicit user confirmation.",
+      inputSchema: deleteEstimateInputSchema,
+    },
+    async (args, extra) => runTool(() => deleteEstimate(toolClient(client, extra), args.estimate_id)),
+  );
+
+  server.registerTool(
+    "list_estimate_messages",
+    {
+      title: "List estimate messages",
+      description:
+        "GET /v2/estimates/{ESTIMATE_ID}/messages. Lists send/accept/decline/re-open and email messages for an estimate. Harvest does not document GET .../messages/new for estimates (invoice preview has no estimate equivalent).",
+      inputSchema: listEstimateMessagesInputSchema,
+    },
+    async (args, extra) => runTool(() => listEstimateMessages(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "create_estimate_message",
+    {
+      title: "Create estimate message",
+      description:
+        "POST /v2/estimates/{ESTIMATE_ID}/messages. Omit event_type to email the estimate (requires recipients and/or send_me_a_copy=true). event_type=send marks a draft as sent without emailing. event_type=accept marks a sent estimate accepted. event_type=decline marks a sent estimate declined. event_type=re-open reopens an accepted or declined estimate. Email send, event_type=send, and any accept/decline/re-open call that includes recipients[] or send_me_a_copy=true are blocked unless DANGEROUS_SEND=1 (Mike GO). Event-only accept/decline/re-open are not send-gated — matching invoice close/draft/re-open, because that flag is only the live-email / mark-as-sent gate. Still require explicit user confirmation and a matching current state. Smoke tests must not use the send path. Do not claim the estimate was sent unless this tool succeeds. Harvest does not document a messages/new preview for estimates.",
+      inputSchema: createEstimateMessageInputSchema,
+    },
+    async (args, extra) => runTool(() => createEstimateMessage(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "delete_estimate_message",
+    {
+      title: "Delete estimate message",
+      description:
+        "DELETE /v2/estimates/{ESTIMATE_ID}/messages/{MESSAGE_ID}. Requires confirm=true after explicit user confirmation.",
+      inputSchema: deleteEstimateMessageInputSchema,
+    },
+    async (args, extra) =>
+      runTool(() => deleteEstimateMessage(toolClient(client, extra), args.estimate_id, args.message_id)),
   );
 
   server.registerTool(

@@ -21434,7 +21434,7 @@ var StdioServerTransport = class {
 // ../../package.json
 var package_default = {
   name: "m2avc-harvest-mcp",
-  version: "0.2.0",
+  version: "0.4.0",
   private: true,
   description: "Marketplace plugin semver \u2014 single source of truth for harvest-rest User-Agent (m2avc-harvest-mcp/<semver> (mn@m2avc.com)). Keep plugin.json and servers/harvest-rest/package.json versions equal. Never put tokens here."
 };
@@ -21465,7 +21465,7 @@ function assertDangerousSendAllowed(action, env = process.env) {
     return;
   }
   throw new DangerousSendBlockedError(
-    `${action} is blocked unless DANGEROUS_SEND=1 (default off) and Mike has GO'd a live send. Do not email real client invoices or mark them sent in smoke tests. Use a throwaway draft + create_invoice_payment notes round-trip instead.`
+    `${action} is blocked unless DANGEROUS_SEND=1 (default off) and Mike has GO'd a live send. Do not email real client invoices or estimates or mark them sent in smoke tests. Use a throwaway draft (invoice payment notes round-trip, or an unsending estimate draft) instead.`
   );
 }
 function readTrimmed(env, key) {
@@ -21827,13 +21827,30 @@ async function listContacts(client, input) {
   });
 }
 
+// src/tools/iso-date.ts
+function utcTodayIsoDate(nowMs = Date.now()) {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+function isRealIsoDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const date3 = new Date(Date.UTC(year, month - 1, day));
+  return date3.getUTCFullYear() === year && date3.getUTCMonth() === month - 1 && date3.getUTCDate() === day;
+}
+var isoDateSchema = external_exports.string().refine(isRealIsoDate, "start_date must be a real YYYY-MM-DD calendar date").refine((value) => value <= utcTodayIsoDate(), "start_date must not be in the future");
+
 // src/tools/estimates.ts
 var estimateStateSchema = external_exports.enum(["draft", "sent", "accepted", "declined"]);
+var estimateCalendarDateSchema = external_exports.string().refine(isRealIsoDate, "must be a real YYYY-MM-DD calendar date");
 var listEstimatesInputSchema = external_exports.object({
   client_id: external_exports.coerce.number().int().positive().optional(),
-  updated_since: external_exports.string().optional(),
-  from: external_exports.string().optional(),
-  to: external_exports.string().optional(),
+  updated_since: external_exports.string().datetime({ offset: true }).optional(),
+  from: estimateCalendarDateSchema.optional(),
+  to: estimateCalendarDateSchema.optional(),
   state: estimateStateSchema.optional(),
   page: external_exports.coerce.number().int().positive().optional(),
   per_page: external_exports.coerce.number().int().min(1).max(2e3).optional()
@@ -21841,6 +21858,120 @@ var listEstimatesInputSchema = external_exports.object({
 var getEstimateInputSchema = external_exports.object({
   estimate_id: external_exports.coerce.number().int().positive()
 }).strict();
+var createEstimateLineItemSchema = external_exports.object({
+  kind: external_exports.string().min(1),
+  description: external_exports.string().optional(),
+  quantity: external_exports.number().optional(),
+  unit_price: external_exports.number(),
+  taxed: external_exports.boolean().optional(),
+  taxed2: external_exports.boolean().optional()
+}).strict();
+var estimateLineItemSchema = external_exports.object({
+  id: external_exports.coerce.number().int().positive().optional(),
+  kind: external_exports.string().optional(),
+  description: external_exports.string().optional(),
+  quantity: external_exports.number().optional(),
+  unit_price: external_exports.number().optional(),
+  taxed: external_exports.boolean().optional(),
+  taxed2: external_exports.boolean().optional(),
+  _destroy: external_exports.boolean().optional()
+}).strict().superRefine((item, ctx) => {
+  if (item._destroy === true && item.id === void 0) {
+    ctx.addIssue({
+      code: external_exports.ZodIssueCode.custom,
+      message: "Line items with _destroy=true must include a valid id.",
+      path: ["id"]
+    });
+  }
+});
+var estimateHeaderFieldsSchema = external_exports.object({
+  client_id: external_exports.coerce.number().int().positive().optional(),
+  number: external_exports.string().optional(),
+  purchase_order: external_exports.string().optional(),
+  tax: external_exports.number().optional(),
+  tax2: external_exports.number().optional(),
+  discount: external_exports.number().optional(),
+  subject: external_exports.string().optional(),
+  notes: external_exports.string().optional(),
+  currency: external_exports.string().optional(),
+  issue_date: estimateCalendarDateSchema.optional()
+});
+var createEstimateInputSchema = estimateHeaderFieldsSchema.extend({
+  client_id: external_exports.coerce.number().int().positive(),
+  line_items: external_exports.array(createEstimateLineItemSchema).optional()
+}).strict();
+var updateEstimateInputSchema = estimateHeaderFieldsSchema.extend({
+  estimate_id: external_exports.coerce.number().int().positive(),
+  line_items: external_exports.array(estimateLineItemSchema).optional()
+}).strict();
+var deleteEstimateInputSchema = external_exports.object({
+  estimate_id: external_exports.coerce.number().int().positive(),
+  confirm: external_exports.literal(true)
+}).strict();
+var ESTIMATE_HEADER_KEYS = [
+  "client_id",
+  "number",
+  "purchase_order",
+  "tax",
+  "tax2",
+  "discount",
+  "subject",
+  "notes",
+  "currency",
+  "issue_date"
+];
+function copyEstimateHeaders(input) {
+  const body = {};
+  for (const key of ESTIMATE_HEADER_KEYS) {
+    const value = input[key];
+    if (value !== void 0) {
+      body[key] = value;
+    }
+  }
+  return body;
+}
+function toEstimateLineItemPayload(item) {
+  const payload = {};
+  if ("id" in item && item.id !== void 0) {
+    payload.id = item.id;
+  }
+  if (item.kind !== void 0) {
+    payload.kind = item.kind;
+  }
+  if (item.description !== void 0) {
+    payload.description = item.description;
+  }
+  if (item.quantity !== void 0) {
+    payload.quantity = item.quantity;
+  }
+  if (item.unit_price !== void 0) {
+    payload.unit_price = item.unit_price;
+  }
+  if (item.taxed !== void 0) {
+    payload.taxed = item.taxed;
+  }
+  if (item.taxed2 !== void 0) {
+    payload.taxed2 = item.taxed2;
+  }
+  if ("_destroy" in item && item._destroy !== void 0) {
+    payload._destroy = item._destroy;
+  }
+  return payload;
+}
+function buildCreateEstimateBody(input) {
+  const body = copyEstimateHeaders(input);
+  if (input.line_items !== void 0) {
+    body.line_items = input.line_items.map(toEstimateLineItemPayload);
+  }
+  return body;
+}
+function buildUpdateEstimateBody(input) {
+  const body = copyEstimateHeaders(input);
+  if (input.line_items !== void 0) {
+    body.line_items = input.line_items.map(toEstimateLineItemPayload);
+  }
+  return body;
+}
 async function listEstimates(client, input) {
   return client.request({
     method: "GET",
@@ -21862,17 +21993,158 @@ async function getEstimate(client, input) {
     path: `/estimates/${input.estimate_id}`
   });
 }
+async function createEstimate(client, input) {
+  return client.request({
+    method: "POST",
+    path: "/estimates",
+    body: buildCreateEstimateBody(input)
+  });
+}
+async function updateEstimate(client, input) {
+  return client.request({
+    method: "PATCH",
+    path: `/estimates/${input.estimate_id}`,
+    body: buildUpdateEstimateBody(input)
+  });
+}
+async function deleteEstimate(client, estimateId) {
+  return client.request({
+    method: "DELETE",
+    path: `/estimates/${estimateId}`
+  });
+}
+
+// src/tools/estimate-messages.ts
+var estimateMessageEventTypes = ["send", "accept", "decline", "re-open"];
+var eventTypeSchema = external_exports.enum(estimateMessageEventTypes);
+var estimateMessageRecipientSchema = external_exports.object({
+  name: external_exports.string().optional(),
+  email: external_exports.string().min(1)
+}).strict();
+var createEstimateMessageInputSchema = external_exports.object({
+  estimate_id: external_exports.coerce.number().int().positive(),
+  event_type: eventTypeSchema.optional(),
+  recipients: external_exports.array(estimateMessageRecipientSchema).optional(),
+  subject: external_exports.string().optional(),
+  body: external_exports.string().optional(),
+  send_me_a_copy: external_exports.boolean().optional()
+}).strict();
+var listEstimateMessagesInputSchema = external_exports.object({
+  estimate_id: external_exports.coerce.number().int().positive(),
+  updated_since: external_exports.string().optional(),
+  page: external_exports.coerce.number().int().positive().optional(),
+  per_page: external_exports.coerce.number().int().min(1).max(2e3).optional()
+}).strict();
+var deleteEstimateMessageInputSchema = external_exports.object({
+  estimate_id: external_exports.coerce.number().int().positive(),
+  message_id: external_exports.coerce.number().int().positive(),
+  confirm: external_exports.literal(true)
+}).strict();
+function gatedEstimateSendAction(input) {
+  switch (input.event_type) {
+    case void 0:
+      return "create_estimate_message email send (omit event_type)";
+    case "send":
+      return "create_estimate_message event_type=send";
+    case "accept":
+    case "decline":
+    case "re-open":
+      return `create_estimate_message email fields with event_type=${input.event_type}`;
+    default: {
+      const exhaustive = input.event_type;
+      throw new Error(`Unsupported estimate message event_type: ${String(exhaustive)}`);
+    }
+  }
+}
+function assertEstimateMessageEventType(eventType) {
+  switch (eventType) {
+    case "send":
+    case "accept":
+    case "decline":
+    case "re-open":
+      return;
+    default: {
+      const exhaustive = eventType;
+      throw new Error(`Unsupported estimate message event_type: ${String(exhaustive)}`);
+    }
+  }
+}
+function buildCreateEstimateMessageBody(input) {
+  if (input.event_type !== void 0) {
+    assertEstimateMessageEventType(input.event_type);
+  } else {
+    const hasRecipients = (input.recipients?.length ?? 0) > 0;
+    if (!hasRecipients && input.send_me_a_copy !== true) {
+      throw new Error(
+        "Sending an estimate email (omit event_type) requires recipients[] and/or send_me_a_copy=true. Use event_type=send to mark a draft as sent without emailing."
+      );
+    }
+  }
+  const body = {};
+  if (input.event_type !== void 0) {
+    body.event_type = input.event_type;
+  }
+  if (input.recipients !== void 0) {
+    body.recipients = input.recipients.map((recipient) => {
+      const item = { email: recipient.email };
+      if (recipient.name !== void 0) {
+        item.name = recipient.name;
+      }
+      return item;
+    });
+  }
+  if (input.subject !== void 0) {
+    body.subject = input.subject;
+  }
+  if (input.body !== void 0) {
+    body.body = input.body;
+  }
+  if (input.send_me_a_copy !== void 0) {
+    body.send_me_a_copy = input.send_me_a_copy;
+  }
+  return body;
+}
+async function listEstimateMessages(client, input) {
+  return client.request({
+    method: "GET",
+    path: `/estimates/${input.estimate_id}/messages`,
+    query: {
+      updated_since: input.updated_since,
+      page: input.page,
+      per_page: input.per_page
+    }
+  });
+}
+function isGatedEstimateSend(input) {
+  return input.event_type === void 0 || input.event_type === "send" || (input.recipients?.length ?? 0) > 0 || input.send_me_a_copy === true;
+}
+async function createEstimateMessage(client, input, env = process.env) {
+  if (isGatedEstimateSend(input)) {
+    assertDangerousSendAllowed(gatedEstimateSendAction(input), env);
+  }
+  return client.request({
+    method: "POST",
+    path: `/estimates/${input.estimate_id}/messages`,
+    body: buildCreateEstimateMessageBody(input)
+  });
+}
+async function deleteEstimateMessage(client, estimateId, messageId) {
+  return client.request({
+    method: "DELETE",
+    path: `/estimates/${estimateId}/messages/${messageId}`
+  });
+}
 
 // src/tools/invoice-messages.ts
 var invoiceMessageEventTypes = ["send", "close", "draft", "re-open"];
-var eventTypeSchema = external_exports.enum(invoiceMessageEventTypes);
+var eventTypeSchema2 = external_exports.enum(invoiceMessageEventTypes);
 var invoiceMessageRecipientSchema = external_exports.object({
   name: external_exports.string().optional(),
   email: external_exports.string().min(1)
 }).strict();
 var createInvoiceMessageInputSchema = external_exports.object({
   invoice_id: external_exports.coerce.number().int().positive(),
-  event_type: eventTypeSchema.optional(),
+  event_type: eventTypeSchema2.optional(),
   recipients: external_exports.array(invoiceMessageRecipientSchema).optional(),
   subject: external_exports.string().optional(),
   body: external_exports.string().optional(),
@@ -22071,7 +22343,6 @@ async function deleteInvoicePayment(client, invoiceId, paymentId) {
 }
 
 // src/tools/billable-rates.ts
-var isoDateSchema = external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/, "start_date must be YYYY-MM-DD");
 var listUserBillableRatesInputSchema = external_exports.object({
   user_id: external_exports.coerce.number().int().positive(),
   page: external_exports.coerce.number().int().positive().optional(),
@@ -22083,7 +22354,7 @@ var getUserBillableRateInputSchema = external_exports.object({
 }).strict();
 var createUserBillableRateInputSchema = external_exports.object({
   user_id: external_exports.coerce.number().int().positive(),
-  amount: external_exports.number(),
+  amount: external_exports.number().finite(),
   start_date: isoDateSchema.optional()
 }).strict();
 function buildCreateBillableRateBody(input) {
@@ -22117,22 +22388,6 @@ async function createUserBillableRate(client, input) {
   });
 }
 
-// src/tools/iso-date.ts
-function utcTodayIsoDate(nowMs = Date.now()) {
-  return new Date(nowMs).toISOString().slice(0, 10);
-}
-function isRealIsoDate(value) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return false;
-  }
-  const year = Number(value.slice(0, 4));
-  const month = Number(value.slice(5, 7));
-  const day = Number(value.slice(8, 10));
-  const date3 = new Date(Date.UTC(year, month - 1, day));
-  return date3.getUTCFullYear() === year && date3.getUTCMonth() === month - 1 && date3.getUTCDate() === day;
-}
-var isoDateSchema2 = external_exports.string().refine(isRealIsoDate, "start_date must be a real YYYY-MM-DD calendar date").refine((value) => value <= utcTodayIsoDate(), "start_date must not be in the future");
-
 // src/tools/cost-rates.ts
 var listUserCostRatesInputSchema = external_exports.object({
   user_id: external_exports.coerce.number().int().positive(),
@@ -22145,8 +22400,8 @@ var getUserCostRateInputSchema = external_exports.object({
 }).strict();
 var createUserCostRateInputSchema = external_exports.object({
   user_id: external_exports.coerce.number().int().positive(),
-  amount: external_exports.number(),
-  start_date: isoDateSchema2.optional(),
+  amount: external_exports.number().finite(),
+  start_date: isoDateSchema.optional(),
   confirm_replacement: external_exports.literal(true).optional()
 }).strict();
 function buildCreateCostRateBody(input) {
@@ -22180,7 +22435,7 @@ function isCostRateReplacement(startDate, existingStartDates) {
   if (startDate === void 0) {
     return true;
   }
-  return existingStartDates.some((existing) => startDate < existing);
+  return existingStartDates.some((existing) => startDate <= existing);
 }
 function assertCostRateReplacementAcknowledged(input, existingStartDates) {
   if (!isCostRateReplacement(input.start_date, existingStartDates)) {
@@ -22190,7 +22445,7 @@ function assertCostRateReplacementAcknowledged(input, existingStartDates) {
     return;
   }
   throw new HarvestConfigError(
-    "create_user_cost_rate would replace existing rate(s). Pass confirm_replacement=true after explicit user confirmation. Omitting start_date replaces all rates; a start_date earlier than an existing rate backdates over it."
+    "create_user_cost_rate would replace existing rate(s). Pass confirm_replacement=true after explicit user confirmation. Omitting start_date replaces all rates; a start_date earlier than or equal to an existing rate replaces it."
   );
 }
 async function listUserCostRates(client, input) {
@@ -22577,7 +22832,7 @@ function registerHarvestRestTools(server, client) {
     "list_user_cost_rates",
     {
       title: "List user cost rates",
-      description: "GET /v2/users/{USER_ID}/cost_rates. Lists a user's cost rates (oldest start_date first). Official remote MCP does not expose this. Requires Administrator permission (not Manager) to edit cost rates.",
+      description: "GET /v2/users/{USER_ID}/cost_rates. Lists a user's cost rates (oldest start_date first). Official remote MCP does not expose this. Administrator only (not Manager).",
       inputSchema: listUserCostRatesInputSchema
     },
     async (args, extra) => runTool(() => listUserCostRates(toolClient(client, extra), args))
@@ -22586,7 +22841,7 @@ function registerHarvestRestTools(server, client) {
     "get_user_cost_rate",
     {
       title: "Get user cost rate",
-      description: "GET /v2/users/{USER_ID}/cost_rates/{COST_RATE_ID}. Harvest API v2 supports retrieve. Official remote MCP does not expose this.",
+      description: "GET /v2/users/{USER_ID}/cost_rates/{COST_RATE_ID}. Harvest API v2 supports retrieve. Official remote MCP does not expose this. Administrator only (not Manager).",
       inputSchema: getUserCostRateInputSchema
     },
     async (args, extra) => runTool(() => getUserCostRate(toolClient(client, extra), args))
@@ -22595,7 +22850,7 @@ function registerHarvestRestTools(server, client) {
     "create_user_cost_rate",
     {
       title: "Create user cost rate",
-      description: "POST /v2/users/{USER_ID}/cost_rates. Administrator only (not Manager). amount is required; start_date is optional (real YYYY-MM-DD, not in the future). Omitting start_date or using a start_date earlier than an existing rate replaces rate history \u2014 requires confirm_replacement=true after explicit user confirmation.",
+      description: "POST /v2/users/{USER_ID}/cost_rates. Administrator only (not Manager). amount is required; start_date is optional (real YYYY-MM-DD, not in the future). Omitting start_date or using a start_date earlier than or equal to an existing rate replaces rate history \u2014 requires confirm_replacement=true after explicit user confirmation.",
       inputSchema: createUserCostRateInputSchema
     },
     async (args, extra) => runTool(() => createUserCostRate(toolClient(client, extra), args))
@@ -22631,10 +22886,10 @@ function registerHarvestRestTools(server, client) {
     "list_estimates",
     {
       title: "List estimates",
-      description: "GET /v2/estimates. Official remote MCP has no estimates tools. Filter with client_id, state (draft|sent|accepted|declined), from, to, updated_since. Read-only.",
+      description: "GET /v2/estimates. Official remote MCP has no estimates tools. Filter with client_id, state (draft|sent|accepted|declined), from, to, updated_since.",
       inputSchema: listEstimatesInputSchema
     },
-    async (args) => runTool(() => listEstimates(client, args))
+    async (args, extra) => runTool(() => listEstimates(toolClient(client, extra), args))
   );
   server.registerTool(
     "get_estimate",
@@ -22643,7 +22898,61 @@ function registerHarvestRestTools(server, client) {
       description: "GET /v2/estimates/{ESTIMATE_ID}. Returns the estimate including line_items and client_key (public client URL). Does not send or accept the estimate.",
       inputSchema: getEstimateInputSchema
     },
-    async (args) => runTool(() => getEstimate(client, args))
+    async (args, extra) => runTool(() => getEstimate(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "create_estimate",
+    {
+      title: "Create estimate",
+      description: "POST /v2/estimates. Creates a draft estimate. client_id is required. Optional header fields: number, purchase_order, tax, tax2, discount, subject, notes, currency, issue_date. Optional line_items[] require kind and unit_price (description, quantity, taxed, taxed2 optional). Does not send the estimate. Official remote MCP has no estimates tools.",
+      inputSchema: createEstimateInputSchema
+    },
+    async (args, extra) => runTool(() => createEstimate(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "update_estimate",
+    {
+      title: "Update estimate",
+      description: "PATCH /v2/estimates/{ESTIMATE_ID}. Update estimate header fields and line items. Create a line item by omitting id; update by sending id; delete with id + _destroy=true. Omitted fields are left unchanged. Official remote MCP has no estimates tools.",
+      inputSchema: updateEstimateInputSchema
+    },
+    async (args, extra) => runTool(() => updateEstimate(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "delete_estimate",
+    {
+      title: "Delete estimate",
+      description: "DELETE /v2/estimates/{ESTIMATE_ID}. Permanently deletes the estimate. Requires confirm=true after explicit user confirmation.",
+      inputSchema: deleteEstimateInputSchema
+    },
+    async (args, extra) => runTool(() => deleteEstimate(toolClient(client, extra), args.estimate_id))
+  );
+  server.registerTool(
+    "list_estimate_messages",
+    {
+      title: "List estimate messages",
+      description: "GET /v2/estimates/{ESTIMATE_ID}/messages. Lists send/accept/decline/re-open and email messages for an estimate. Harvest does not document GET .../messages/new for estimates (invoice preview has no estimate equivalent).",
+      inputSchema: listEstimateMessagesInputSchema
+    },
+    async (args, extra) => runTool(() => listEstimateMessages(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "create_estimate_message",
+    {
+      title: "Create estimate message",
+      description: "POST /v2/estimates/{ESTIMATE_ID}/messages. Omit event_type to email the estimate (requires recipients and/or send_me_a_copy=true). event_type=send marks a draft as sent without emailing. event_type=accept marks a sent estimate accepted. event_type=decline marks a sent estimate declined. event_type=re-open reopens an accepted or declined estimate. Email send, event_type=send, and any accept/decline/re-open call that includes recipients[] or send_me_a_copy=true are blocked unless DANGEROUS_SEND=1 (Mike GO). Event-only accept/decline/re-open are not send-gated \u2014 matching invoice close/draft/re-open, because that flag is only the live-email / mark-as-sent gate. Still require explicit user confirmation and a matching current state. Smoke tests must not use the send path. Do not claim the estimate was sent unless this tool succeeds. Harvest does not document a messages/new preview for estimates.",
+      inputSchema: createEstimateMessageInputSchema
+    },
+    async (args, extra) => runTool(() => createEstimateMessage(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "delete_estimate_message",
+    {
+      title: "Delete estimate message",
+      description: "DELETE /v2/estimates/{ESTIMATE_ID}/messages/{MESSAGE_ID}. Requires confirm=true after explicit user confirmation.",
+      inputSchema: deleteEstimateMessageInputSchema
+    },
+    async (args, extra) => runTool(() => deleteEstimateMessage(toolClient(client, extra), args.estimate_id, args.message_id))
   );
   server.registerTool(
     "update_project_user_assignment",

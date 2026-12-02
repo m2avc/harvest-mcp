@@ -4,9 +4,9 @@ Custom **stdio MCP server** for Harvest API v2 resources that the official remot
 
 This is the **single** REST entrypoint for this plugin. Do not add a second stdio package.
 
-## Tools (P0 + P1 + P2 read)
+## Tools (P0 + P1 + P2 estimates)
 
-Invoice update/messages/payments plus user billable/cost rates, invoice item categories, read-only estimates, and project assignment hourly rates. See the root README and [docs/API_V2_GAP_MATRIX.md](../../docs/API_V2_GAP_MATRIX.md).
+Invoice update/messages/payments plus user billable/cost rates, invoice item categories, estimate create/update/delete/messages, and project assignment hourly rates. See the root README and [docs/API_V2_GAP_MATRIX.md](../../docs/API_V2_GAP_MATRIX.md).
 
 ## Auth
 
@@ -18,7 +18,7 @@ Environment only (never commit):
 | `HARVEST_ACCOUNT_ID` | yes | `Harvest-Account-Id` |
 | `HARVEST_USER_AGENT` | no | `User-Agent` (default `m2avc-harvest-mcp/<semver> (mn@m2avc.com)`; `<semver>` from repo-root `package.json`). Harvest requires the integration author contact, not the end-user email. See [Overview](https://help.getharvest.com/api-v2/introduction/overview/general/). |
 | `HARVEST_API_BASE` | no | Override API root (tests) |
-| `DANGEROUS_SEND` | no | Must be `1` to email, `event_type=send`, or `send_thank_you=true`. Default off. Mike GO required. |
+| `DANGEROUS_SEND` | no | Must be `1` to email an invoice or estimate, `event_type=send`, or `send_thank_you=true`. Default off. Mike GO required. Invoice close/draft/re-open and estimate accept/decline/re-open are not gated by this flag. |
 
 Copy `.env.example` locally. Do not put tokens in plugin `mcp.json`.
 
