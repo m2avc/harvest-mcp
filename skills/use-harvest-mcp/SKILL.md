@@ -29,6 +29,8 @@ Organize work around what tools return (do not invent values):
 - `Expense = { id, project, category, spent_date, total_cost, notes }`
 - `Invoice = { id, client, state, line_items, amounts }`
 - `InvoiceMessage = { id, event_type, recipients, subject, body }`
+- `Estimate = { id, client, state, line_items, amounts, client_key }`
+- `EstimateMessage = { id, event_type, recipients, subject, body }`
 - `InvoicePayment = { id, amount, paid_at, paid_date, notes }`
 - `BillableRate = { id, amount, start_date, end_date }`
 - `UserAssignment` (harvest-rest / API v2 PATCH): `{ id, use_default_rates, hourly_rate }`
@@ -65,6 +67,28 @@ Use `preview_invoice_message` (`GET .../messages/new`) to fetch Harvest’s conf
 - Invoice mutations (`update_invoice`, deletes, payments, non-send messages) need **explicit user confirmation** first. Email / `event_type=send` / `send_thank_you` keep the stronger `DANGEROUS_SEND` + Mike GO gate.
 - Never claim an invoice was sent, emailed, closed, re-opened, or paid unless the corresponding `harvest-rest` tool succeeded.
 - Prefer the `harvest-invoices` skill for invoice workflows.
+
+## Estimates
+
+Official remote MCP has **no estimate tools**. `harvest-rest` lists, gets, creates drafts, updates, deletes, and records estimate messages.
+
+**Sending and client-visible state** are via `create_estimate_message`. Call accept / decline / re-open **only** when the estimate is already in the matching state:
+
+| `event_type` | Allowed current `state` | Effect | Gate |
+| --- | --- | --- | --- |
+| omitted | draft or sent (as Harvest allows) | Email the estimate. Requires `recipients[]` and/or `send_me_a_copy=true`. | `DANGEROUS_SEND=1` + Mike GO |
+| `send` | **draft** only | Mark a draft as sent. Does **not** email. | `DANGEROUS_SEND=1` + Mike GO |
+| `accept` | **sent** only | Mark a sent estimate accepted. | Explicit user confirmation. **Not** `DANGEROUS_SEND` — same reason as invoice `close` / `draft` / `re-open`: that flag is only the live-email / mark-as-sent gate, not every client-visible state change. |
+| `decline` | **sent** only | Mark a sent estimate declined. | Same as `accept`. |
+| `re-open` | **accepted** or **declined** | Re-open a closed estimate. | Same as `accept`. |
+
+Harvest does not document `GET .../estimates/{id}/messages/new`. There is no estimate preview tool.
+
+- After `create_estimate`, the estimate is still a **draft** until a message tool succeeds.
+- Email send (omit `event_type`) and `event_type=send` require host `DANGEROUS_SEND=1` and Mike GO. Without that flag the tool errors; do not work around it.
+- Estimate mutations (`create_estimate`, `update_estimate`, deletes, non-send messages) need **explicit user confirmation** first.
+- Never claim an estimate was sent, emailed, accepted, declined, or re-opened unless the corresponding `harvest-rest` tool succeeded.
+- Prefer the `harvest-estimates` skill for estimate workflows.
 
 ## Full official tool map (35)
 
@@ -170,18 +194,26 @@ Skill: `harvest-invoices`
 | `list_invoice_item_categories` | GET invoice line-item `kind` categories |
 | `get_invoice_item_category` | GET one invoice item category |
 | `create_invoice_item_category` | POST an invoice item category |
-| `list_estimates` | List estimates (read-only) |
-| `get_estimate` | Get one estimate (read-only; `client_key` for public URL) |
+| `list_estimates` | List estimates |
+| `get_estimate` | Get one estimate (`client_key` for public URL) |
+| `create_estimate` | Create a **draft** estimate (`client_id` required) |
+| `update_estimate` | PATCH estimate headers; line items create / update / `_destroy` |
+| `delete_estimate` | Delete an estimate (`confirm=true` after explicit user confirmation) |
+| `list_estimate_messages` | List messages for an estimate |
+| `create_estimate_message` | Email, or `event_type` send / accept / decline / re-open |
+| `delete_estimate_message` | Delete a message (`confirm=true`) |
 | `update_project_user_assignment` | PATCH assignment `use_default_rates` / `uses_default_rate` + `hourly_rate` |
 
-These rate, category, and invoice tools live on the **same** `servers/harvest-rest` stdio server. Do not add a second stdio server.
+These rate, category, invoice, and estimate tools live on the **same** `servers/harvest-rest` stdio server. Do not add a second stdio server.
 
 ## Known gaps
 
 Still not on official remote MCP or this REST server (see `docs/API_V2_GAP_MATRIX.md`):
 
-- Invoice **PDF** binary download (public client URL may still be derived from `client_key` on a retrieved invoice).
-- Invoice item category **update/delete**; estimate create/update/delete/messages; retainers, recurring invoice admin, PTO, roles.
+- Invoice **PDF** binary download (public client URL may still be derived from `client_key` on a retrieved invoice). Same for estimate PDFs via `client_key`.
+- Invoice item category **update/delete**; estimate item categories; expense **receipt upload** (multipart; official `update_expense` and harvest-rest do not attach files); retainers, recurring invoice admin, PTO, roles.
+- Project `starts_on` / `ends_on` and computed time/expense `is_locked` / `locked_reason` (official `create_project` / `update_project` may not expose dates; lock flags are not writable).
+- Harvest does not document `GET /v2/estimates/{id}/messages/new` (no estimate message preview).
 - If a needed capability is missing, use official `submit_feedback` rather than inventing a workaround that mutates data incorrectly.
 
 Harvest API v2 requires `User-Agent` = integration name + author contact ([Overview](https://help.getharvest.com/api-v2/introduction/overview/general/)). General rate limit **100 / 15s**; Reports **100 / 15min**. On `429`, honor `Retry-After`.
@@ -189,8 +221,8 @@ Harvest API v2 requires `User-Agent` = integration name + author contact ([Overv
 ## Do not
 
 - Paste secrets (tokens, Account IDs) into chat or commit them
-- Claim an invoice was sent, emailed, or paid without a successful tool result
+- Claim an invoice or estimate was sent, emailed, or paid without a successful tool result
 - Rewrite payment `notes` (pass the user’s text character-for-character)
-- Fabricate time, expense, or invoice data when a tool fails
-- Thin coverage — prefer the mapped official tool for timers/projects/expenses, and `harvest-rest` for invoice mutations and rate tools listed above
+- Fabricate time, expense, invoice, or estimate data when a tool fails
+- Thin coverage — prefer the mapped official tool for timers/projects/expenses, and `harvest-rest` for invoice/estimate mutations and rate tools listed above
 - Add a second stdio REST server — extend `servers/harvest-rest` instead

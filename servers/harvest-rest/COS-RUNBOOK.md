@@ -1,6 +1,6 @@
 # Harvest CoS local runbook — harvest-rest
 
-Keep PRs **draft** until Harvest CoS smoke passes. Never email a real client invoice. Never `event_type=send` on a live client invoice without **Mike GO**.
+Keep PRs **draft** until Harvest CoS smoke passes. Never email a real client invoice or estimate. Never `event_type=send` on a live client invoice or estimate without **Mike GO**.
 
 **Mike human GO is required before Marketplace publish or a public version tag.** CoS smoke is not a publish.
 
@@ -44,7 +44,7 @@ Set on the **host** (Cursor MCP env or your shell). Do not put tokens in repo `m
 | `HARVEST_ACCESS_TOKEN` | yes | `Authorization: Bearer …` |
 | `HARVEST_ACCOUNT_ID` | yes | `Harvest-Account-Id` |
 | `HARVEST_USER_AGENT` | no | `User-Agent` (default `m2avc-harvest-mcp/<semver> (mn@m2avc.com)` from root `package.json`). CoS may set `harvest-cos-smoke (you@example.com)`. |
-| `DANGEROUS_SEND` | no | Default **off**. Only `DANGEROUS_SEND=1` unlocks email send (omit `event_type`), `event_type=send`, and `send_thank_you=true`. Requires Mike GO. |
+| `DANGEROUS_SEND` | no | Default **off**. Only `DANGEROUS_SEND=1` unlocks invoice/estimate email send (omit `event_type`), `event_type=send`, and `send_thank_you=true`. Requires Mike GO. Invoice close/draft/re-open and estimate accept/decline/re-open are not gated by this flag. |
 
 Copy `servers/harvest-rest/.env.example` locally if useful. Never commit a filled `.env`.
 
@@ -88,7 +88,7 @@ cd servers/harvest-rest && npm test
    - Cursor Settings → MCP → `harvest-rest` → environment: `HARVEST_ACCESS_TOKEN`, `HARVEST_ACCOUNT_ID`, `HARVEST_USER_AGENT`
    - or a **user-local** `~/.cursor/mcp.json` (never commit) with the same `env` keys and `command`/`args` pointing at this repo’s `servers/harvest-rest/dist/index.js`
    - or launch Cursor from a shell that already exported those variables (host may inherit them)
-5. Confirm **one** `harvest-rest` server (not a second stdio package). Tools must include all **22** names in `REST_TOOL_NAMES` (P0 invoice/rates + P1 cost rates/categories + P2 estimates).
+5. Confirm **one** `harvest-rest` server (not a second stdio package). Tools must include all **28** names in `REST_TOOL_NAMES` (P0 invoice/rates + P1 cost rates/categories + P2 estimates including write/messages).
 
 Leave `DANGEROUS_SEND` unset. If it was previously set in Cursor MCP env, remove it and reload MCP before smoke.
 
@@ -110,9 +110,9 @@ These fail for different reasons. Do not treat a tool error as “the server is 
 
 ## Pre-publish live smoke matrix
 
-**Source of truth for Marketplace republish of 0.3.0.** Harvest CoS must prove every harvest-rest tool that is safe without **Mike GO**. Run tools **through harvest-rest MCP in Cursor**, not only raw REST/curl or `npm test`.
+**Source of truth for Marketplace republish of 0.4.0 (not a publish).** Harvest CoS must prove every harvest-rest tool that is safe without **Mike GO**. Run tools **through harvest-rest MCP in Cursor**, not only raw REST/curl or `npm test`.
 
-`REST_TOOL_NAMES` is 22 tools. Each row is one of:
+`REST_TOOL_NAMES` is 28 tools. Each row is one of:
 
 | Tag | Meaning |
 | --- | --- |
@@ -124,7 +124,8 @@ Rules for every live call:
 
 - `DANGEROUS_SEND` **unset**. Clear inherited env and reload MCP before starting.
 - Never email a client. Never `event_type=send`. Never `send_thank_you=true`.
-- Throwaway **draft** on an **M2 internal client** (official `create_invoice` if needed). Confirm `state` is `draft` via official `get_invoice`.
+- Throwaway **draft invoice** on an **M2 internal client** (official `create_invoice` if needed). Confirm `state` is `draft` via official `get_invoice`.
+- Throwaway **draft estimate** via harvest-rest `create_estimate` on that same M2 internal client. Name it clearly (for example `COS smoke — throwaway DRAFT`). Confirm `state` is `draft` via `get_estimate`. Delete it afterward. Never use the send path.
 - Resolve ids from official list tools or from the just-returned list. Do not invent ids, last names, project names, or client names.
 - Do not commit tokens, Account IDs, person names, or exact rates.
 
@@ -132,13 +133,13 @@ Automated `test/e2e-live.test.ts` remains a **subset** (throwaway `update_invoic
 
 | Count | Tag |
 | ---: | --- |
-| 18 | Required live |
+| 24 | Required live |
 | 2 | Optional live |
 | 2 | Unit-only (gated) |
 
-`create_invoice_message` send/email paths stay **Unit-only (gated)** even though the same tool’s non-send events are Required live when a matching-state throwaway exists.
+`create_invoice_message` and `create_estimate_message` send/email paths stay **Unit-only (gated)** even though the same tools’ non-send events are Required live when a matching-state throwaway exists.
 
-### Matrix (all 22)
+### Matrix (all 28)
 
 | Tool | Tag | Live bar |
 | --- | --- | --- |
@@ -162,7 +163,13 @@ Automated `test/e2e-live.test.ts` remains a **subset** (throwaway `update_invoic
 | `get_invoice_item_category` | Required live | Id from the list just returned |
 | `create_invoice_item_category` | Optional live | Only if the operator will delete it in the Harvest UI afterward (harvest-rest has no category delete) |
 | `list_estimates` | Required live | Read-only; empty list is a pass |
-| `get_estimate` | Required live | Id from the list; skip if the list is empty |
+| `get_estimate` | Required live | Id from the throwaway create, or from the list |
+| `create_estimate` | Required live | Clearly named throwaway draft on the M2 internal client |
+| `update_estimate` | Required live | Multi-line `notes` on that throwaway draft |
+| `delete_estimate` | Required live | Cleanup of that draft (`confirm=true`) if CoS created it |
+| `list_estimate_messages` | Required live | List on the throwaway draft (empty list is a pass) |
+| `create_estimate_message` | Required live (non-send) / Unit-only (send) | Non-send `event_type` only when the throwaway is already in the matching state. Never omit `event_type`. Never `event_type=send`. |
+| `delete_estimate_message` | Required live | Cleanup of a message CoS created (`confirm=true`). Skip if none created. |
 | `update_project_user_assignment` | Unit-only (gated) | Mike-confirm procedure only |
 
 ### Morning run (Required live) — MCP callbook
@@ -337,12 +344,36 @@ Pass: list + get `200`. Empty list → skip get. Administrator only (not Manager
 
 Pass: list + get `200`. Use an id from the list.
 
-**Estimates (read-only)**
+**Estimates (throwaway draft)**
+
+Resolve `client_id` from official `list_clients` (M2 internal). Create a clearly named draft, mutate notes, list messages, then delete.
+
+```json
+{
+  "name": "create_estimate",
+  "arguments": {
+    "client_id": 0,
+    "subject": "COS smoke — throwaway DRAFT",
+    "notes": "  COS smoke — keep  verbatim\n\t#ref  ",
+    "line_items": [{ "kind": "Service", "description": "COS smoke line", "unit_price": 1 }]
+  }
+}
+```
+
+```json
+{
+  "name": "update_estimate",
+  "arguments": {
+    "estimate_id": 0,
+    "notes": "  COS smoke — keep  verbatim\n\t#ref  \nupdated"
+  }
+}
+```
 
 ```json
 {
   "name": "list_estimates",
-  "arguments": { "per_page": 10 }
+  "arguments": { "client_id": 0, "state": "draft", "per_page": 10 }
 }
 ```
 
@@ -353,7 +384,21 @@ Pass: list + get `200`. Use an id from the list.
 }
 ```
 
-Pass: list `200` (empty is OK). Get only when the list returned an id. Do not send, accept, or create estimates.
+```json
+{
+  "name": "list_estimate_messages",
+  "arguments": { "estimate_id": 0, "per_page": 10 }
+}
+```
+
+```json
+{
+  "name": "delete_estimate",
+  "arguments": { "estimate_id": 0, "confirm": true }
+}
+```
+
+Pass: create returns `state` `draft`. Update preserves notes. List/get `200`. Message list may be empty. Delete only the CoS-created throwaway (`confirm=true`). Do **not** omit `event_type`. Do **not** call `event_type=send`. Do not accept, decline, or re-open unless a matching-state throwaway already exists (skip in default morning smoke).
 
 ### Optional live (reversible M2 only)
 
@@ -390,6 +435,8 @@ Out of default smoke. CI already mocks these. Live writes need an explicit opera
 | `create_user_cost_rate` with omitted, matching, or earlier `start_date` | Requires `confirm_replacement=true` (Mike GO) |
 | `create_invoice_message` omit `event_type` | Emails the client (`DANGEROUS_SEND=1` + Mike GO) |
 | `create_invoice_message` `event_type=send` | Marks a draft sent (`DANGEROUS_SEND=1` + Mike GO) |
+| `create_estimate_message` omit `event_type` | Emails the client (`DANGEROUS_SEND=1` + Mike GO) |
+| `create_estimate_message` `event_type=send` | Marks a draft estimate sent (`DANGEROUS_SEND=1` + Mike GO) |
 | `create_invoice_payment` `send_thank_you=true` | Thank-you email (`DANGEROUS_SEND=1` + Mike GO) |
 
 Rate-write procedure (only when an operator has explicitly asked to change a rate):
@@ -403,6 +450,8 @@ Rate-write procedure (only when an operator has explicitly asked to change a rat
 
 - `create_invoice_message` with **no** `event_type` (emails the client)
 - `create_invoice_message` with `event_type=send` (marks sent; Mike GO only)
+- `create_estimate_message` with **no** `event_type` (emails the client)
+- `create_estimate_message` with `event_type=send` (marks sent; Mike GO only)
 - `create_invoice_payment` with `send_thank_you=true`
 - `create_user_billable_rate`
 - `update_project_user_assignment`

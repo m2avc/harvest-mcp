@@ -11,7 +11,8 @@ import { deleteInvoice, updateInvoice } from "../src/tools/invoices.js";
  * Live Harvest CoS smoke (skipped unless creds + throwaway draft id).
  *
  * ONLY: update a throwaway draft + payment notes round-trip.
- * NEVER: create_invoice_message email send, event_type=send, or send_thank_you.
+ * NEVER: create_invoice_message or create_estimate_message email send,
+ * event_type=send, or send_thank_you.
  * Those paths stay unit/mocked or require DANGEROUS_SEND=1 + Mike GO.
  */
 describe("HARVEST_E2E_INVOICE_ID", () => {

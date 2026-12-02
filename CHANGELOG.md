@@ -9,6 +9,37 @@ Version fields that must stay equal: root `package.json`, `plugin.json`, and
 
 Do not put tokens, Account IDs, person names, or exact live rates in this file.
 
+## [0.4.0] - 2026-12-02
+
+Estimate write support on `harvest-rest`. Official remote MCP is unchanged (35
+tools at `https://api.harvestapp.com/mcp`). Do **not** treat this version bump
+as a Marketplace publish.
+
+### harvest-rest tools
+
+- `create_estimate` (`POST /v2/estimates`; `client_id` required; draft)
+- `update_estimate` (`PATCH /v2/estimates/{id}`; line items create / update / `_destroy`)
+- `delete_estimate` (`DELETE`; `confirm=true`)
+- `list_estimate_messages`, `create_estimate_message`, `delete_estimate_message`
+- No `preview_estimate_message`: Harvest does not document `GET .../estimates/{id}/messages/new`
+
+### Marketplace security gate
+
+- Estimate email (omit `event_type`) and `event_type=send` stay behind
+  `DANGEROUS_SEND=1` + Mike GO, same as invoices
+- `accept` / `decline` / `re-open` are **not** `DANGEROUS_SEND`-gated, matching
+  invoice `close` / `draft` / `re-open`: that flag is only the live-email /
+  mark-as-sent gate. They still need explicit user confirmation and a matching
+  current estimate state
+- Default User-Agent `m2avc-harvest-mcp/0.4.0 (mn@m2avc.com)` from root
+  `package.json`
+
+### Docs
+
+- `docs/API_V2_GAP_MATRIX.md` refreshed for estimate writes plus remaining v2
+  gaps (expense receipt multipart, project date fields / lock flags, estimate
+  item categories, beta expense approve/withdraw, and others)
+
 ## [0.3.0] - 2026-09-09
 
 Marketplace republish prep. `harvest-rest` remains the plugin’s single REST

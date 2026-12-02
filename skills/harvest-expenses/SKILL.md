@@ -31,8 +31,17 @@ Related: `list_projects` (resolve project before creating an expense)
 3. Confirm amount, date, project, category, and notes after create/update.
 4. Do not invent receipt URLs or costs when the tool fails — report the error.
 
+## Receipts
+
+Official `create_expense` / `update_expense` do **not** upload receipts. Harvest API v2 accepts `receipt` only as a **multipart/form-data** file on `POST`/`PATCH /v2/expenses`. harvest-rest is JSON-only and has no receipt-attach tool. Do not invent a receipt URL or claim a receipt was uploaded.
+
+Expense `is_locked` / `locked_reason` are computed (invoiced, approved, archived, or related project/person constraints). They are not write parameters.
+
+Beta Harvest endpoints `POST /v2/expenses/{id}/approve` and `/withdraw` are not on official MCP or harvest-rest.
+
 ## Do not
 
 - Create expenses without clear user intent and amount/date context
 - Fabricate category or project IDs
 - Claim reimbursement status the MCP did not return
+- Claim a receipt was attached (not supported on either Harvest MCP surface here)

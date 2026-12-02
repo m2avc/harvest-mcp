@@ -5,7 +5,7 @@
 Agent Plugin that connects [Harvest](https://www.getharvest.com/) through:
 
 1. **Harvest’s official remote MCP** at `https://api.harvestapp.com/mcp` (`streamable-http`) — OAuth, 35 tools.
-2. **This plugin’s `harvest-rest` stdio server** (`servers/harvest-rest`) — Harvest API v2 invoice update/delete, messages, payments, user billable/cost rates, invoice item categories, read-only estimates, and project assignment hourly rates. **One** stdio REST entrypoint.
+2. **This plugin’s `harvest-rest` stdio server** (`servers/harvest-rest`) — Harvest API v2 invoice and estimate update/delete, messages, payments, user billable/cost rates, invoice item categories, and project assignment hourly rates. **One** stdio REST entrypoint.
 
 This is community packaging by M2 AV Consulting, LLC. It is **not** an official Harvest Inc listing.
 
@@ -13,12 +13,12 @@ This is community packaging by M2 AV Consulting, LLC. It is **not** an official 
 
 1. Install this plugin (Marketplace, cursor.directory, or local `~/.cursor/plugins/local/harvest-mcp`).
 2. Complete Harvest **OAuth** when the host prompts you for the official remote MCP. Do not paste personal access tokens into chat or into this repo.
-3. For **harvest-rest** (invoices + rates), set these environment variables on the host (inherited by the stdio server). Do not put secrets in `mcp.json` (that file is public package data):
+3. For **harvest-rest** (invoices, estimates + rates), set these environment variables on the host (inherited by the stdio server). Do not put secrets in `mcp.json` (that file is public package data):
 
    - `HARVEST_ACCESS_TOKEN` — Harvest personal access token or OAuth access token
    - `HARVEST_ACCOUNT_ID` — numeric Harvest account ID
    - `HARVEST_USER_AGENT` — optional; defaults to `m2avc-harvest-mcp/<semver> (mn@m2avc.com)` where `<semver>` is the root `package.json` `version` (integration author contact, not the end-user Harvest email). See [API v2 headers](https://help.getharvest.com/api-v2/introduction/overview/general/).
-   - `DANGEROUS_SEND` — leave unset. Only `1` (plus Mike GO) unlocks emailing, `event_type=send`, or `send_thank_you=true`
+   - `DANGEROUS_SEND` — leave unset. Only `1` (plus Mike GO) unlocks invoice/estimate emailing, `event_type=send`, or `send_thank_you=true`
 
 4. Node.js 22+ (supported LTS) is required to run `harvest-rest`. Reload / reconnect MCP if tools do not appear.
 
@@ -49,12 +49,14 @@ Plugin `mcp.json` uses Agent Plugins schema (`streamable-http` + `stdio`).
 - `Expense = { id, project, category, spent_date, total_cost, notes }`
 - `Invoice = { id, client, state, line_items, amounts }`
 - `InvoiceMessage = { id, event_type, recipients, subject, body }`
+- `Estimate = { id, client, state, line_items, amounts, client_key }`
+- `EstimateMessage = { id, event_type, recipients, subject, body }`
 - `InvoicePayment = { id, amount, paid_at, paid_date, notes }`
 - `BillableRate = { id, amount, start_date, end_date }`
 - `UserAssignment` (harvest-rest PATCH / API v2): `{ id, project, user, use_default_rates, hourly_rate }`
 - Official MCP `list_project_assignments` uses `{ uses_default_rate, billable_rate }` — same meaning, different field names. Do not send the official shape on `update_project_user_assignment`.
 
-Official MCP **creates drafts**. Sending, closing, reopening, updating, deleting, and recording payments are on **harvest-rest**. Never claim an invoice was sent unless `create_invoice_message` succeeded.
+Official MCP **creates invoice drafts**. Sending, closing, reopening, updating, deleting, and recording payments are on **harvest-rest**. Official MCP has **no estimate tools**; list/get/create/update/delete and estimate messages are on **harvest-rest**. Never claim an invoice or estimate was sent unless the matching `create_*_message` tool succeeded.
 
 ## Skills
 
@@ -65,6 +67,7 @@ Official MCP **creates drafts**. Sending, closing, reopening, updating, deleting
 | `harvest-projects-clients-tasks` | Clients, projects, tasks, budgets, team assignments |
 | `harvest-expenses` | Expense categories, list/get/create/update expenses |
 | `harvest-invoices` | List/get/create drafts (official MCP); update/delete, messages, payments (`harvest-rest`) |
+| `harvest-estimates` | List/get/create/update/delete estimates and estimate messages (`harvest-rest` only) |
 | `harvest-rates-and-assignments` | User billable/cost rates + assignment `use_default_rates` / `hourly_rate` (`harvest-rest`) |
 
 ## Official remote MCP tools (35)
@@ -106,6 +109,12 @@ Invoices: `list_invoices`, `get_invoice`, `create_invoice`, `create_invoice_from
 | `create_invoice_item_category` | `POST /v2/invoice_item_categories` |
 | `list_estimates` | `GET /v2/estimates` |
 | `get_estimate` | `GET /v2/estimates/{ESTIMATE_ID}` |
+| `create_estimate` | `POST /v2/estimates` (`client_id` required; creates a draft) |
+| `update_estimate` | `PATCH /v2/estimates/{ESTIMATE_ID}` (line items: create / update / `_destroy`) |
+| `delete_estimate` | `DELETE /v2/estimates/{ESTIMATE_ID}` |
+| `list_estimate_messages` | `GET /v2/estimates/{ESTIMATE_ID}/messages` |
+| `create_estimate_message` | `POST /v2/estimates/{ESTIMATE_ID}/messages` (`event_type`: send \| accept \| decline \| re-open, or omit to email) |
+| `delete_estimate_message` | `DELETE /v2/estimates/{ESTIMATE_ID}/messages/{MESSAGE_ID}` |
 | `update_project_user_assignment` | `PATCH /v2/projects/{PROJECT_ID}/user_assignments/{USER_ASSIGNMENT_ID}` |
 
 Official `assign_user_to_project` accepts **only** `project_id` + `user_id`. Set rates with `update_project_user_assignment` (`use_default_rates` / `uses_default_rate` + `hourly_rate`).
@@ -116,7 +125,7 @@ See `skills/use-harvest-mcp/SKILL.md` and `servers/harvest-rest/COS-RUNBOOK.md`.
 
 | | |
 | --- | --- |
-| **Is** | Official Harvest MCP URL + one REST stdio server for documented API v2 invoice, rate, and item-category gaps |
+| **Is** | Official Harvest MCP URL + one REST stdio server for documented API v2 invoice, estimate, rate, and item-category gaps |
 | **Isn’t** | A Cursor Marketplace “official Harvest” listing by Harvest Inc |
 | **Isn’t** | A full Harvest REST reimplementation (timers, projects, expenses stay on the official MCP) |
 | **Isn’t** | Company-specific invoicing procedures or private client data |

@@ -41,7 +41,7 @@ export function assertDangerousSendAllowed(action: string, env: NodeJS.ProcessEn
     return;
   }
   throw new DangerousSendBlockedError(
-    `${action} is blocked unless DANGEROUS_SEND=1 (default off) and Mike has GO'd a live send. Do not email real client invoices or mark them sent in smoke tests. Use a throwaway draft + create_invoice_payment notes round-trip instead.`,
+    `${action} is blocked unless DANGEROUS_SEND=1 (default off) and Mike has GO'd a live send. Do not email real client invoices or estimates or mark them sent in smoke tests. Use a throwaway draft (invoice payment notes round-trip, or an unsending estimate draft) instead.`,
   );
 }
 

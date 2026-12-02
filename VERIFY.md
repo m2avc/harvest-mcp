@@ -4,9 +4,9 @@
 | --- | --- |
 | Schema `plugin.json` | PASS (agent-plugins 1.0.0 via jsonschema Draft202012 against live schema) |
 | Schema `mcp.json` | PASS (`harvest` streamable-http → `https://api.harvestapp.com/mcp`; `harvest-rest` stdio → `node ${PLUGIN_ROOT}/servers/harvest-rest/dist/index.js`) |
-| Skills frontmatter | PASS (`use-harvest-mcp`, `harvest-timers-and-time`, `harvest-projects-clients-tasks`, `harvest-expenses`, `harvest-invoices`, `harvest-rates-and-assignments`) |
+| Skills frontmatter | PASS (`use-harvest-mcp`, `harvest-timers-and-time`, `harvest-projects-clients-tasks`, `harvest-expenses`, `harvest-invoices`, `harvest-estimates`, `harvest-rates-and-assignments`) |
 | Official 35-tool map | PASS (all 35 tools named in `skills/use-harvest-mcp/SKILL.md`) |
-| harvest-rest tools | PASS (P0 invoice/rates + P1 cost rates/categories + P2 read-only estimates) — **one** stdio server |
+| harvest-rest tools | PASS (P0 invoice/rates + P1 cost rates/categories + P2 estimates including write/messages) — **one** stdio server |
 | Unit tests | PASS → `cd servers/harvest-rest && npm test` (invoice + rates paths; no live creds). CI: `.github/workflows/ci.yml` on every PR. |
 | Typecheck + bundle | PASS → `npm run typecheck && npm run build` |
 | Public-safe scan | PASS (mcp.json, .env.example, COS-RUNBOOK, skills: no tokens / Account IDs / live person names / exact rates) |
@@ -14,7 +14,7 @@
 | `@anysphere/cursor-plugins` loader | SKIP on Grok Bot box (package/IDE loader not available the same way as Cursor IDE) |
 | Customize / Reload Window | SKIP — Grok Bot does not load `~/.cursor/plugins/local`; Marketplace/dashboard plugins only |
 | Live MCP OAuth smoke | SKIP here — host may already have a user Harvest connection separately |
-| Live harvest-rest CoS smoke | SKIP in CI — CoS via harvest-rest MCP before merge/publish. Full 22-tool **Pre-publish live smoke matrix** in `servers/harvest-rest/COS-RUNBOOK.md` (not only invoice + payment). Throwaway draft on M2 internal client. No invoice email. Mike GO before Marketplace publish. |
+| Live harvest-rest CoS smoke | SKIP in CI — CoS via harvest-rest MCP before merge/publish. Full 28-tool **Pre-publish live smoke matrix** in `servers/harvest-rest/COS-RUNBOOK.md` (not only invoice + payment). Throwaway invoice/estimate drafts on M2 internal client. No client email. Mike GO before Marketplace publish. |
 
 ## harvest-rest unit coverage (no secrets)
 
@@ -42,13 +42,13 @@ Asserted without calling Harvest:
 - `delete_invoice` / `delete_invoice_message` / `delete_invoice_payment` require `confirm: true`
 - Payment `amount` finite and `> 0`; line items with `_destroy: true` require `id`; payment `inputSchema` is a plain ZodObject
 - P1: invoice item categories list/get/create; user cost rates list/get/create (mocked; no live API calls or mutations). Live smoke verification excludes `create_user_cost_rate` and `create_invoice_item_category`.
-- P2: estimates list/get (read-only; no create/send)
+- P2: estimates list/get/create/update/delete; estimate messages list/create/delete; email/`event_type=send` blocked unless `DANGEROUS_SEND=1`; accept/decline/re-open not send-gated (invoice close/draft/re-open convention). No `preview_estimate_message` (Harvest does not document `GET .../estimates/{id}/messages/new`)
 
 ## Live CoS smoke (optional; do not commit tokens)
 
 See `servers/harvest-rest/COS-RUNBOOK.md` for how CoS connects (`HARVEST_ACCESS_TOKEN`, `HARVEST_ACCOUNT_ID`, `User-Agent`).
 
-**Based on main after PR #14 (including PR #12 and PR #4):** See **Pre-publish live smoke matrix** in `servers/harvest-rest/COS-RUNBOOK.md` for every harvest-rest tool (`REST_TOOL_NAMES`, 22): Required live / Optional live / Unit-only (gated), plus MCP call shapes. Morning CoS before merge of release-affecting tools / before publish is that Required-live set (reads + throwaway-draft non-send mutations), not only `update_invoice` + payment notes. Automated `test/e2e-live.test.ts` stays a subset. Cost-rate list/get/create are Administrator only. `create_user_cost_rate` and `create_invoice_item_category` stay Optional live (excluded from the Required-live bar). `DANGEROUS_SEND` unset (clear inherited env + reload MCP). No client email. **Mike human GO** before Marketplace publish or a public version tag. Rate writes and send paths stay Unit-only unless Mike confirms.
+**Based on main after estimate-write support:** See **Pre-publish live smoke matrix** in `servers/harvest-rest/COS-RUNBOOK.md` for every harvest-rest tool (`REST_TOOL_NAMES`, 28): Required live / Optional live / Unit-only (gated), plus MCP call shapes. Morning CoS before merge of release-affecting tools / before publish is that Required-live set (reads + throwaway-draft non-send mutations), not only `update_invoice` + payment notes. Automated `test/e2e-live.test.ts` stays a subset. Cost-rate list/get/create are Administrator only. `create_user_cost_rate` and `create_invoice_item_category` stay Optional live (excluded from the Required-live bar). `DANGEROUS_SEND` unset (clear inherited env + reload MCP). No client email. **Mike human GO** before Marketplace publish or a public version tag. Rate writes and send paths stay Unit-only unless Mike confirms. A live estimate smoke, if run, must be a clearly named throwaway **draft** on a test client, then deleted; never the send path.
 
 Automated invoice e2e (subset of the matrix; does not replace Required-live MCP calls):
 

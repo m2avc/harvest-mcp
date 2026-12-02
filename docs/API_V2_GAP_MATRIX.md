@@ -1,6 +1,6 @@
 # Harvest API v2 gap matrix
 
-Scraped **2026-09-08** from [https://help.getharvest.com/api-v2/](https://help.getharvest.com/api-v2/) via HTTP fetch of HTML (no browser, no screenshots).
+Scraped **2026-09-08** from [https://help.getharvest.com/api-v2/](https://help.getharvest.com/api-v2/) via HTTP fetch of HTML (no browser, no screenshots). **Re-checked 2026-12-02** against the same Estimates, Estimate Messages, Estimate Item Categories, Expenses, and Projects pages for harvest-rest estimate writes and remaining notable gaps.
 
 This matrix compares every documented v2 page/endpoint/behavior against:
 
@@ -14,7 +14,7 @@ Do **not** implement every missing domain endpoint in the P0 reliability PR. Use
 | --- | --- |
 | **P0** | Client reliability (headers, User-Agent, 429 `Retry-After`, error surfacing, docs). This PR. |
 | **P1** | Highest-value official-MCP gaps still missing from harvest-rest (invoice item categories, user cost rates). Follow-up draft. |
-| **P2** | Remaining documented endpoints (estimates, PTO, roles, leftover CRUD, extra reports). Later drafts. |
+| **P2** | Remaining documented endpoints (estimate item categories, PTO, roles, leftover CRUD, extra reports). Later drafts. |
 
 | Status | Meaning |
 | --- | --- |
@@ -171,29 +171,36 @@ Line items are **not** a separate resource: create/update/`_destroy` on `POST/PA
 
 ### Estimates
 
-Official MCP has no estimate tools. harvest-rest adds read-only list/get. Create/update/delete/messages stay deferred.
+Official MCP has no estimate tools. harvest-rest covers list/get/create/update/delete and messages. Line items are **not** a separate resource: create/update/`_destroy` on `POST/PATCH /v2/estimates`. PDF is **not** a REST binary endpoint; `client_key` builds `{subdomain}.harvestapp.com/client/estimates/{CLIENT_KEY}`. Harvest does **not** document `GET /v2/estimates/{ID}/messages/new` (invoice `preview_invoice_message` has no estimate equivalent) — do not add `preview_estimate_message`.
 
 | Method | Path | REST | MCP | Priority | Status |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/v2/estimates` | `list_estimates` | — | P2 | done (REST, read-only) |
-| GET | `/v2/estimates/{ESTIMATE_ID}` | `get_estimate` | — | P2 | done (REST, read-only) |
-| POST | `/v2/estimates` | — | — | P2 | todo |
-| PATCH | `/v2/estimates/{ESTIMATE_ID}` | — | — | P2 | todo |
-| DELETE | `/v2/estimates/{ESTIMATE_ID}` | — | — | P2 | todo |
-| GET | `/v2/estimates/{ID}/messages` | — | — | P2 | todo |
-| POST | `/v2/estimates/{ID}/messages` | — | — | P2 | todo (gate email like invoices) |
-| DELETE | `/v2/estimates/{ID}/messages/{MESSAGE_ID}` | — | — | P2 | todo |
+| GET | `/v2/estimates` | `list_estimates` | — | P2 | done (REST) |
+| GET | `/v2/estimates/{ESTIMATE_ID}` | `get_estimate` | — | P2 | done (REST) |
+| POST | `/v2/estimates` | `create_estimate` | — | P2 | done (REST) |
+| PATCH | `/v2/estimates/{ESTIMATE_ID}` + line items | `update_estimate` | — | P2 | done (REST) |
+| DELETE | `/v2/estimates/{ESTIMATE_ID}` | `delete_estimate` | — | P2 | done (REST) |
+| GET | `/v2/estimates/{ID}/messages` | `list_estimate_messages` | — | P2 | done (REST) |
+| POST | `/v2/estimates/{ID}/messages` (email / `event_type`) | `create_estimate_message` (email + `send` gated by `DANGEROUS_SEND`; accept/decline/re-open match invoice close/draft/re-open — not send-gated) | — | P2 | done (REST) |
+| GET | `/v2/estimates/{ID}/messages/new` | — | — | P2 | n/a (not documented) |
+| DELETE | `/v2/estimates/{ID}/messages/{MESSAGE_ID}` | `delete_estimate_message` | — | P2 | done (REST) |
 | GET/POST/PATCH/DELETE | `/v2/estimate_item_categories` | — | — | P2 | todo |
 
 ### Expenses
+
+`receipt` on create/update is a **file** and requires `multipart/form-data`. Official MCP `update_expense` does not upload receipts. harvest-rest is JSON-only (`Content-Type: application/json`) and does **not** add a receipt tool in this PR: MCP stdio has no file-upload convention, and multipart would be a new client pattern rather than a small estimate-write gap. `is_locked` / `locked_reason` are computed (invoiced, approved, archived, or related project/person constraints), not write fields. `POST /v2/expenses/{ID}/approve` and `/withdraw` are documented as **beta**.
 
 | Method | Path | REST | MCP | Priority | Status |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v2/expenses` | — | `list_expenses` | P2 | done (MCP) |
 | GET | `/v2/expenses/{EXPENSE_ID}` | — | `get_expense` | P2 | done (MCP) |
-| POST | `/v2/expenses` | — | `create_expense` | P2 | done (MCP) |
-| PATCH | `/v2/expenses/{EXPENSE_ID}` | — | `update_expense` | P2 | done (MCP) |
+| POST | `/v2/expenses` (JSON) | — | `create_expense` | P2 | done (MCP; no receipt) |
+| POST | `/v2/expenses` multipart `receipt` | — | — | P2 | todo (needs multipart + file transport) |
+| PATCH | `/v2/expenses/{EXPENSE_ID}` (JSON) | — | `update_expense` | P2 | done (MCP; no receipt) |
+| PATCH | `/v2/expenses/{EXPENSE_ID}` multipart `receipt` / `delete_receipt` | — | — | P2 | todo (needs multipart + file transport) |
 | DELETE | `/v2/expenses/{EXPENSE_ID}` | — | — | P2 | todo |
+| POST | `/v2/expenses/{ID}/approve` | — | — | P2 | todo (beta) |
+| POST | `/v2/expenses/{ID}/withdraw` | — | — | P2 | todo (beta) |
 | GET | `/v2/expense_categories` | — | `list_expense_categories` | P2 | done (MCP) |
 | GET | `/v2/expense_categories/{ID}` | — | — | P2 | todo |
 | POST | `/v2/expense_categories` | — | — | P2 | todo |
@@ -225,12 +232,14 @@ Official MCP has no estimate tools. harvest-rest adds read-only list/get. Create
 
 ### Projects
 
+`starts_on` / `ends_on` are documented create/update parameters. Official MCP `create_project` / `update_project` may not expose them; harvest-rest does not PATCH projects. There is **no** dedicated date-lock write API. Time entries and expenses expose computed `is_locked` / `locked_reason` (invoiced, approved, archived, or related constraints). Project `fee_schedule` / `milestones` / `tag_ids` are also undocumented on official MCP.
+
 | Method | Path | REST | MCP | Priority | Status |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v2/projects` | — | `list_projects` | P2 | done (MCP) |
 | GET | `/v2/projects/{PROJECT_ID}` | — | — | P2 | todo |
-| POST | `/v2/projects` | — | `create_project` | P2 | done (MCP) |
-| PATCH | `/v2/projects/{PROJECT_ID}` | — | `update_project` | P2 | done (MCP) |
+| POST | `/v2/projects` | — | `create_project` | P2 | partial (MCP; `starts_on`/`ends_on`/milestones/tags unknown) |
+| PATCH | `/v2/projects/{PROJECT_ID}` | — | `update_project` | P2 | partial (MCP; `starts_on`/`ends_on`/milestones/`tag_ids` unknown) |
 | DELETE | `/v2/projects/{PROJECT_ID}` | — | — | P2 | todo |
 
 ### Project user assignments
@@ -358,11 +367,15 @@ Official MCP also has `submit_feedback` (not a v2 REST resource).
 ### P2 — later drafts
 
 - [ ] Invoice item category PATCH/DELETE
-- [x] Estimates list/get (read-only)
-- [ ] Estimate create/update/delete + messages (gate email) + estimate item categories
+- [x] Estimates list/get
+- [x] Estimate create/update/delete + messages (email/`send` gated; accept/decline/re-open match invoice non-send events)
+- [ ] Estimate item categories CRUD
+- [ ] Expense receipt attach (`multipart/form-data`) + `delete_receipt`
+- [ ] Expense approve/withdraw (beta)
+- [ ] Project `starts_on`/`ends_on` (and other official-MCP project field gaps: milestones, tags) if `update_project` does not pass them through
 - [ ] PTO (assignments, allocations, calendars, balances, types, requests, schedules)
 - [ ] Roles, user teammates, `GET /v2/users/me`
-- [ ] Remaining MCP CRUD gaps: delete client/project/task/expense; get-by-id
+- [ ] Remaining MCP CRUD gaps: delete client/project/task/expense; get-by-id; time-entry `external_reference` delete
 - [ ] Contacts get/create/update/delete
 - [ ] Expense reports + uninvoiced report (respect 100/15min)
 - [ ] Pagination helper that follows Harvest `links` (never invent `page`/`cursor`)

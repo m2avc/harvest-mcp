@@ -42,6 +42,10 @@ Requires the Harvest MCP (`use-harvest-mcp` for auth and permissions).
 5. Team changes may require admin/manager permissions — if denied, say so and stop.
 6. Official `assign_user_to_project` accepts only `project_id` + `user_id`. Call harvest-rest `update_project_user_assignment` **only** when the user explicitly requests a rate change **and** confirms it. Use the **user assignment id** with `use_default_rates` / `uses_default_rate` and `hourly_rate`. Do not change rates as a side effect of assigning.
 
+## Project dates and lock flags
+
+Harvest API v2 `POST`/`PATCH /v2/projects` accept `starts_on` and `ends_on`. Official `create_project` / `update_project` may not expose those fields; harvest-rest does not PATCH projects. Time entries and expenses expose computed `is_locked` / `locked_reason` (invoiced, approved, archived, or related constraints) — not writable “date lock” parameters. If the user needs to set project dates or inspect lock reasons, say which field Harvest documents and that this plugin has no dedicated date-lock tool; do not invent a lock toggle.
+
 ## Do not
 
 - Guess project, client, task, or user IDs
