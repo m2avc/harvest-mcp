@@ -51,6 +51,23 @@ export const deleteEstimateMessageInputSchema = z
 export type CreateEstimateMessageInput = z.infer<typeof createEstimateMessageInputSchema>;
 export type EstimateMessageRecipient = z.infer<typeof estimateMessageRecipientSchema>;
 
+export function gatedEstimateSendAction(input: CreateEstimateMessageInput): string {
+  switch (input.event_type) {
+    case undefined:
+      return "create_estimate_message email send (omit event_type)";
+    case "send":
+      return "create_estimate_message event_type=send";
+    case "accept":
+    case "decline":
+    case "re-open":
+      return `create_estimate_message email fields with event_type=${input.event_type}`;
+    default: {
+      const exhaustive: never = input.event_type;
+      throw new Error(`Unsupported estimate message event_type: ${String(exhaustive)}`);
+    }
+  }
+}
+
 export function assertEstimateMessageEventType(eventType: EstimateMessageEventType): void {
   switch (eventType) {
     case "send":
@@ -121,15 +138,22 @@ export async function listEstimateMessages(
  * Email (omit event_type) and event_type=send match invoice create_invoice_message:
  * both are blocked unless DANGEROUS_SEND=1.
  *
- * accept / decline / re-open change client-visible state (accepted, declined, or
- * reopened) but are **not** gated by DANGEROUS_SEND. That matches invoice
- * close / draft / re-open: the flag is only the live-email / mark-as-sent gate,
- * not every state transition. Still require explicit user confirmation before
- * calling, and only when the estimate is already in the matching Harvest state
- * (send: draft; accept/decline: sent; re-open: accepted or declined).
+ * Event-only accept / decline / re-open change client-visible state but are
+ * **not** gated by DANGEROUS_SEND. That matches invoice close / draft / re-open:
+ * the flag is only the live-email / mark-as-sent gate, not every state
+ * transition. Mixing those events with recipients[] or send_me_a_copy=true is
+ * still gated — Harvest's handling of mixed event+email payloads is undocumented,
+ * so the gate does not depend on it. Still require explicit user confirmation
+ * before calling, and only when the estimate is already in the matching Harvest
+ * state (send: draft; accept/decline: sent; re-open: accepted or declined).
  */
 export function isGatedEstimateSend(input: CreateEstimateMessageInput): boolean {
-  return input.event_type === undefined || input.event_type === "send";
+  return (
+    input.event_type === undefined ||
+    input.event_type === "send" ||
+    (input.recipients?.length ?? 0) > 0 ||
+    input.send_me_a_copy === true
+  );
 }
 
 export async function createEstimateMessage(
@@ -138,11 +162,7 @@ export async function createEstimateMessage(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<unknown> {
   if (isGatedEstimateSend(input)) {
-    const action =
-      input.event_type === "send"
-        ? "create_estimate_message event_type=send"
-        : "create_estimate_message email send (omit event_type)";
-    assertDangerousSendAllowed(action, env);
+    assertDangerousSendAllowed(gatedEstimateSendAction(input), env);
   }
   return client.request({
     method: "POST",

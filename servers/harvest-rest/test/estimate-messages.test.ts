@@ -48,6 +48,39 @@ describe("create_estimate_message", () => {
     assert.deepEqual(requests[0]?.bodyJson, { event_type: "send" });
   });
 
+  it("blocks accept, decline, and re-open when email fields are present unless DANGEROUS_SEND=1", async () => {
+    const { client, requests } = createMockClient({
+      responseBody: { id: 2, event_type: "accept" },
+    });
+    await assert.rejects(
+      () =>
+        createEstimateMessage(
+          client,
+          createEstimateMessageInputSchema.parse({
+            estimate_id: 1439818,
+            event_type: "accept",
+            recipients: [{ email: "richard@example.com" }],
+          }),
+          {},
+        ),
+      (error: unknown) => error instanceof DangerousSendBlockedError,
+    );
+    await assert.rejects(
+      () =>
+        createEstimateMessage(
+          client,
+          createEstimateMessageInputSchema.parse({
+            estimate_id: 1439818,
+            event_type: "decline",
+            send_me_a_copy: true,
+          }),
+          {},
+        ),
+      (error: unknown) => error instanceof DangerousSendBlockedError,
+    );
+    assert.equal(requests.length, 0);
+  });
+
   it("supports accept, decline, and re-open without DANGEROUS_SEND", async () => {
     for (const event_type of ["accept", "decline", "re-open"] as const) {
       const body = buildCreateEstimateMessageBody(

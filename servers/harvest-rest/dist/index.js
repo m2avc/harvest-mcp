@@ -22040,6 +22040,22 @@ var deleteEstimateMessageInputSchema = external_exports.object({
   message_id: external_exports.coerce.number().int().positive(),
   confirm: external_exports.literal(true)
 }).strict();
+function gatedEstimateSendAction(input) {
+  switch (input.event_type) {
+    case void 0:
+      return "create_estimate_message email send (omit event_type)";
+    case "send":
+      return "create_estimate_message event_type=send";
+    case "accept":
+    case "decline":
+    case "re-open":
+      return `create_estimate_message email fields with event_type=${input.event_type}`;
+    default: {
+      const exhaustive = input.event_type;
+      throw new Error(`Unsupported estimate message event_type: ${String(exhaustive)}`);
+    }
+  }
+}
 function assertEstimateMessageEventType(eventType) {
   switch (eventType) {
     case "send":
@@ -22100,12 +22116,11 @@ async function listEstimateMessages(client, input) {
   });
 }
 function isGatedEstimateSend(input) {
-  return input.event_type === void 0 || input.event_type === "send";
+  return input.event_type === void 0 || input.event_type === "send" || (input.recipients?.length ?? 0) > 0 || input.send_me_a_copy === true;
 }
 async function createEstimateMessage(client, input, env = process.env) {
   if (isGatedEstimateSend(input)) {
-    const action = input.event_type === "send" ? "create_estimate_message event_type=send" : "create_estimate_message email send (omit event_type)";
-    assertDangerousSendAllowed(action, env);
+    assertDangerousSendAllowed(gatedEstimateSendAction(input), env);
   }
   return client.request({
     method: "POST",
@@ -22925,7 +22940,7 @@ function registerHarvestRestTools(server, client) {
     "create_estimate_message",
     {
       title: "Create estimate message",
-      description: "POST /v2/estimates/{ESTIMATE_ID}/messages. Omit event_type to email the estimate (requires recipients and/or send_me_a_copy=true). event_type=send marks a draft as sent without emailing. event_type=accept marks a sent estimate accepted. event_type=decline marks a sent estimate declined. event_type=re-open reopens an accepted or declined estimate. Email send and event_type=send are blocked unless DANGEROUS_SEND=1 (Mike GO), same as invoices. accept/decline/re-open change client-visible state but are not DANGEROUS_SEND-gated \u2014 matching invoice close/draft/re-open, because that flag is only the live-email / mark-as-sent gate. Still require explicit user confirmation and a matching current state. Smoke tests must not use the send path. Do not claim the estimate was sent unless this tool succeeds. Harvest does not document a messages/new preview for estimates.",
+      description: "POST /v2/estimates/{ESTIMATE_ID}/messages. Omit event_type to email the estimate (requires recipients and/or send_me_a_copy=true). event_type=send marks a draft as sent without emailing. event_type=accept marks a sent estimate accepted. event_type=decline marks a sent estimate declined. event_type=re-open reopens an accepted or declined estimate. Email send, event_type=send, and any accept/decline/re-open call that includes recipients[] or send_me_a_copy=true are blocked unless DANGEROUS_SEND=1 (Mike GO). Event-only accept/decline/re-open are not send-gated \u2014 matching invoice close/draft/re-open, because that flag is only the live-email / mark-as-sent gate. Still require explicit user confirmation and a matching current state. Smoke tests must not use the send path. Do not claim the estimate was sent unless this tool succeeds. Harvest does not document a messages/new preview for estimates.",
       inputSchema: createEstimateMessageInputSchema
     },
     async (args, extra) => runTool(() => createEstimateMessage(toolClient(client, extra), args))

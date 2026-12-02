@@ -27,10 +27,11 @@ as a Marketplace publish.
 
 - Estimate email (omit `event_type`) and `event_type=send` stay behind
   `DANGEROUS_SEND=1` + Mike GO, same as invoices
-- `accept` / `decline` / `re-open` are **not** `DANGEROUS_SEND`-gated, matching
-  invoice `close` / `draft` / `re-open`: that flag is only the live-email /
-  mark-as-sent gate. They still need explicit user confirmation and a matching
-  current estimate state
+- Event-only `accept` / `decline` / `re-open` are **not** `DANGEROUS_SEND`-gated,
+  matching invoice `close` / `draft` / `re-open`: that flag is only the
+  live-email / mark-as-sent gate. Mixing those events with `recipients[]` or
+  `send_me_a_copy=true` is still gated. They still need explicit user
+  confirmation and a matching current estimate state
 - Default User-Agent `m2avc-harvest-mcp/0.4.0 (mn@m2avc.com)` from root
   `package.json`
 

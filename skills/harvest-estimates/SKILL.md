@@ -35,7 +35,7 @@ Harvest does **not** document `GET /v2/estimates/{id}/messages/new`. There is no
 | --- | --- | --- | --- |
 | omitted | draft or sent (as Harvest allows) | Email the estimate. Requires `recipients[]` and/or `send_me_a_copy=true`. | `DANGEROUS_SEND=1` + Mike GO |
 | `send` | **draft** only | Mark a draft as sent. Does **not** email. | `DANGEROUS_SEND=1` + Mike GO |
-| `accept` | **sent** only | Mark a sent estimate accepted. | Explicit user confirmation. **Not** `DANGEROUS_SEND` — same as invoice `close` / `draft` / `re-open`: that flag is only the live-email / mark-as-sent gate. |
+| `accept` | **sent** only | Mark a sent estimate accepted. | Event-only: explicit user confirmation, **not** `DANGEROUS_SEND` (same as invoice `close` / `draft` / `re-open`). Mixing `recipients[]` or `send_me_a_copy=true` is send-gated. |
 | `decline` | **sent** only | Mark a sent estimate declined. | Same as `accept`. |
 | `re-open` | **accepted** or **declined** | Re-open a closed estimate. | Same as `accept`. |
 

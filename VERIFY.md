@@ -42,7 +42,7 @@ Asserted without calling Harvest:
 - `delete_invoice` / `delete_invoice_message` / `delete_invoice_payment` require `confirm: true`
 - Payment `amount` finite and `> 0`; line items with `_destroy: true` require `id`; payment `inputSchema` is a plain ZodObject
 - P1: invoice item categories list/get/create; user cost rates list/get/create (mocked; no live API calls or mutations). Live smoke verification excludes `create_user_cost_rate` and `create_invoice_item_category`.
-- P2: estimates list/get/create/update/delete; estimate messages list/create/delete; email/`event_type=send` blocked unless `DANGEROUS_SEND=1`; accept/decline/re-open not send-gated (invoice close/draft/re-open convention). No `preview_estimate_message` (Harvest does not document `GET .../estimates/{id}/messages/new`)
+- P2: estimates list/get/create/update/delete; estimate messages list/create/delete; email/`event_type=send` blocked unless `DANGEROUS_SEND=1`; event-only accept/decline/re-open not send-gated (invoice close/draft/re-open convention); accept/decline/re-open mixed with `recipients` or `send_me_a_copy` is gated. No `preview_estimate_message` (Harvest does not document `GET .../estimates/{id}/messages/new`)
 
 ## Live CoS smoke (optional; do not commit tokens)
 

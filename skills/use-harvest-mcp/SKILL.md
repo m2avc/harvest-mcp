@@ -78,14 +78,14 @@ Official remote MCP has **no estimate tools**. `harvest-rest` lists, gets, creat
 | --- | --- | --- | --- |
 | omitted | draft or sent (as Harvest allows) | Email the estimate. Requires `recipients[]` and/or `send_me_a_copy=true`. | `DANGEROUS_SEND=1` + Mike GO |
 | `send` | **draft** only | Mark a draft as sent. Does **not** email. | `DANGEROUS_SEND=1` + Mike GO |
-| `accept` | **sent** only | Mark a sent estimate accepted. | Explicit user confirmation. **Not** `DANGEROUS_SEND` — same reason as invoice `close` / `draft` / `re-open`: that flag is only the live-email / mark-as-sent gate, not every client-visible state change. |
+| `accept` | **sent** only | Mark a sent estimate accepted. | Event-only: explicit user confirmation, **not** `DANGEROUS_SEND` (same reason as invoice `close` / `draft` / `re-open`). Mixing `recipients[]` or `send_me_a_copy=true` is send-gated. |
 | `decline` | **sent** only | Mark a sent estimate declined. | Same as `accept`. |
 | `re-open` | **accepted** or **declined** | Re-open a closed estimate. | Same as `accept`. |
 
 Harvest does not document `GET .../estimates/{id}/messages/new`. There is no estimate preview tool.
 
 - After `create_estimate`, the estimate is still a **draft** until a message tool succeeds.
-- Email send (omit `event_type`) and `event_type=send` require host `DANGEROUS_SEND=1` and Mike GO. Without that flag the tool errors; do not work around it.
+- Email send (omit `event_type`), `event_type=send`, and accept/decline/re-open mixed with `recipients[]` or `send_me_a_copy=true` require host `DANGEROUS_SEND=1` and Mike GO. Without that flag the tool errors; do not work around it.
 - Estimate mutations (`create_estimate`, `update_estimate`, deletes, non-send messages) need **explicit user confirmation** first.
 - Never claim an estimate was sent, emailed, accepted, declined, or re-opened unless the corresponding `harvest-rest` tool succeeded.
 - Prefer the `harvest-estimates` skill for estimate workflows.
