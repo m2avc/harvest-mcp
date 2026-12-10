@@ -317,6 +317,28 @@ describe("upload_expense_receipt", () => {
     assert.equal(requests.length, 0);
   });
 
+  it("rejects a hostname that mocked lookup resolves to a private address without fetching", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let fetched = false;
+    await assert.rejects(
+      () =>
+        uploadExpenseReceipt(
+          client,
+          uploadExpenseReceiptInputSchema.parse({ expense_id: 1, url: "https://intranet.example/receipt.jpg" }),
+          {
+            fetchUrl: async () => {
+              fetched = true;
+              return new Response(JPEG);
+            },
+            lookupIps: async () => ["10.0.0.5"],
+          },
+        ),
+      /not allowed/,
+    );
+    assert.equal(fetched, false);
+    assert.equal(requests.length, 0);
+  });
+
   it("reads a real local JPEG from disk (no Harvest HTTP)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "harvest-receipt-"));
     const path = join(dir, "scan.jpg");
