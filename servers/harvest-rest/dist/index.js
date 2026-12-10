@@ -3336,8 +3336,8 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP) {
-      const re = isIP ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
+    function reescapeHostDelimiters(host, isIP2) {
+      const re = isIP2 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re.lastIndex = 0;
       return host.replace(re, (ch) => HOST_DELIMS[ch]);
     }
@@ -4026,8 +4026,8 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+    function canonicalizeHost(parsed, options, schemeHandler, isIP2) {
+      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP2 === false && nonSimpleDomain(parsed.host)) {
         try {
           parsed.host = new URL("http://" + parsed.host).hostname;
         } catch (e) {
@@ -4054,7 +4054,7 @@ var require_fast_uri = __commonJS({
       let malformedHost = false;
       let malformedIPLiteral = false;
       let malformedScheme = false;
-      let isIP = false;
+      let isIP2 = false;
       if (options.reference === "suffix") {
         if (options.scheme) {
           uri = options.scheme + ":" + uri;
@@ -4117,15 +4117,15 @@ var require_fast_uri = __commonJS({
             const bracketedIPLiteral = isIPLiteral(parsed.host);
             const hasIPLiteralBracket = parsed.host.indexOf("[") !== -1 || parsed.host.indexOf("]") !== -1;
             const ipv6result = normalizeIPv6(parsed.host);
-            isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
+            isIP2 = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
-            parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
+            parsed.host = isIP2 ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
               parsed.error = parsed.error || "URI host is malformed.";
               malformedAuthorityOrPort = true;
             }
           } else {
-            isIP = true;
+            isIP2 = true;
           }
         }
         if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
@@ -4142,13 +4142,13 @@ var require_fast_uri = __commonJS({
         }
         const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP2);
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (uri.indexOf("%") !== -1) {
             if (parsed.host !== void 0 && !malformedIPLiteral) {
-              const host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
-              parsed.host = reescapeHostDelimiters(host, isIP);
+              const host = isIP2 ? parsed.host : normalizePercentEncoding(parsed.host, true);
+              parsed.host = reescapeHostDelimiters(host, isIP2);
             }
           }
           if (parsed.path) {
@@ -22650,7 +22650,9 @@ async function deleteInvoice(client, invoiceId) {
 }
 
 // src/tools/expense-receipts.ts
+import { lookup as dnsLookup } from "node:dns/promises";
 import { readFile, stat } from "node:fs/promises";
+import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
 var MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
 var MAX_RECEIPT_REDIRECTS = 10;
@@ -22686,6 +22688,98 @@ var deleteExpenseReceiptInputSchema = external_exports.object({
   expense_id: external_exports.coerce.number().int().positive(),
   confirm: external_exports.literal(true)
 }).strict();
+var BLOCKED_DESTINATIONS = new BlockList();
+BLOCKED_DESTINATIONS.addSubnet("0.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("10.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("100.64.0.0", 10, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("127.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("169.254.0.0", 16, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("172.16.0.0", 12, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("192.168.0.0", 16, "ipv4");
+BLOCKED_DESTINATIONS.addAddress("::", "ipv6");
+BLOCKED_DESTINATIONS.addAddress("::1", "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("fc00::", 7, "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("fe80::", 10, "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("ff00::", 8, "ipv6");
+var MAX_CONTENT_DISPOSITION_CHARS = 1024;
+function blockedDestinationError(hostname2) {
+  return new Error(
+    `Receipt URL host is not allowed (${hostname2}). Loopback, private, link-local, unique-local, and metadata addresses are rejected on the initial URL and every redirect.`
+  );
+}
+function ipv4MappedAddress(address) {
+  const lower = address.toLowerCase();
+  if (!lower.startsWith("::ffff:")) {
+    return void 0;
+  }
+  const rest = address.slice("::ffff:".length);
+  if (isIP(rest) === 4) {
+    return rest;
+  }
+  const halves = rest.split(":");
+  if (halves.length === 2 && halves.every((part) => /^[0-9a-fA-F]{1,4}$/.test(part))) {
+    const high = Number.parseInt(halves[0], 16);
+    const low = Number.parseInt(halves[1], 16);
+    return `${high >> 8 & 255}.${high & 255}.${low >> 8 & 255}.${low & 255}`;
+  }
+  return void 0;
+}
+function isBlockedReceiptIp(address) {
+  const mapped = ipv4MappedAddress(address);
+  if (mapped !== void 0) {
+    return isBlockedReceiptIp(mapped);
+  }
+  const version2 = isIP(address);
+  if (version2 === 4) {
+    return BLOCKED_DESTINATIONS.check(address, "ipv4");
+  }
+  if (version2 === 6) {
+    return BLOCKED_DESTINATIONS.check(address, "ipv6");
+  }
+  return true;
+}
+function isBlockedReceiptHostname(hostname2) {
+  const host = hostname2.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "metadata.google.internal" || host.endsWith(".metadata.google.internal")) {
+    return true;
+  }
+  return false;
+}
+async function defaultLookupIps(hostname2) {
+  const records = await dnsLookup(hostname2, { all: true, verbatim: true });
+  return records.map((record2) => record2.address);
+}
+async function assertPublicReceiptUrl(url, lookupIps = defaultLookupIps) {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
+  }
+  const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
+  if (hostname2.length === 0) {
+    throw new Error("url must include a hostname.");
+  }
+  if (isBlockedReceiptHostname(hostname2)) {
+    throw blockedDestinationError(hostname2);
+  }
+  if (isIP(hostname2) !== 0) {
+    if (isBlockedReceiptIp(hostname2)) {
+      throw blockedDestinationError(hostname2);
+    }
+    return;
+  }
+  let addresses;
+  try {
+    addresses = await lookupIps(hostname2);
+  } catch (error2) {
+    const message = error2 instanceof Error ? error2.message : String(error2);
+    throw new Error(`Receipt URL host could not be resolved (${hostname2}): ${message}`);
+  }
+  if (addresses.length === 0 || addresses.some((address) => isBlockedReceiptIp(address))) {
+    throw blockedDestinationError(hostname2);
+  }
+}
 function extensionForReceiptType(type) {
   switch (type) {
     case "image/jpeg":
@@ -22796,7 +22890,7 @@ function sanitizeReceiptFilename(raw, type) {
   return base.slice(0, 255);
 }
 function filenameFromContentDisposition(header) {
-  if (header === null || header === void 0) {
+  if (header === null || header === void 0 || header.length > MAX_CONTENT_DISPOSITION_CHARS) {
     return void 0;
   }
   const encoded = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(header);
@@ -22808,7 +22902,7 @@ function filenameFromContentDisposition(header) {
       return value;
     }
   }
-  const plain = /filename\s*=\s*("(?:\\.|[^"])*"|[^;]+)/i.exec(header);
+  const plain = /filename\s*=\s*("(?:\\.|[^"\\])*"|[^;]+)/i.exec(header);
   if (!plain?.[1]) {
     return void 0;
   }
@@ -22915,6 +23009,7 @@ async function downloadReceiptFromUrl(sourceUrl, options) {
   const maxAttempts = MAX_RECEIPT_REDIRECTS + 1;
   for (let hop = 0; hop < maxAttempts; hop += 1) {
     throwIfAborted(options.signal);
+    await assertPublicReceiptUrl(current, options.lookupIps);
     const response = await fetchUrlHop(options.fetchImpl, current, options.timeoutMs, options.signal, async (res) => {
       if (isRedirectStatus(res.status)) {
         const location = res.headers.get("location");
@@ -23056,7 +23151,8 @@ async function uploadExpenseReceipt(client, input, io = {}) {
       fetchImpl: io.fetchUrl ?? fetch,
       timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       signal: io.signal,
-      maxBytes
+      maxBytes,
+      lookupIps: io.lookupIps ?? defaultLookupIps
     });
     bytes = downloaded.bytes;
     filenameHint = downloaded.filenameHint;
@@ -23418,7 +23514,7 @@ function registerHarvestRestTools(server, client) {
     "upload_expense_receipt",
     {
       title: "Upload expense receipt",
-      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
       inputSchema: uploadExpenseReceiptFieldsSchema
     },
     async (args, extra) => runTool(

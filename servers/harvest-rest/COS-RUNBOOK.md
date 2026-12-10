@@ -426,7 +426,9 @@ Skip these unless an operator can undo them on the M2 internal account. Not requ
 
 Use the operator-supplied amount and a real past-or-today `start_date` later than the latest listed rate. Do not omit `start_date`. Do not use a matching or earlier `start_date`. Do not publish the amount.
 
-**`upload_expense_receipt` / `delete_expense_receipt`** — only on a **throwaway** expense on the M2 internal account (create via official `create_expense` if needed). Use a tiny local JPEG the harvest-rest process can read, or an http(s) URL that returns JPEG/PNG/GIF/HEIC/PDF bytes. Do not forward tokens. Do not touch production receipts. CI covers this with mocked HTTP only.
+**`upload_expense_receipt` / `delete_expense_receipt`** — only on a **throwaway** expense on the M2 internal account that CoS created for this smoke (official `create_expense` if needed). Use a tiny local JPEG the harvest-rest process can read, or an http(s) URL that returns JPEG/PNG/GIF/HEIC/PDF bytes. Do not forward tokens. Do not touch production receipts. CI covers this with mocked HTTP only.
+
+Neither official MCP nor harvest-rest can `DELETE /v2/expenses/{id}`. After the receipt checks, **remove that same throwaway expense in the Harvest UI** the same day. If upload errors after Harvest may have accepted the PATCH, still call `delete_expense_receipt` (`confirm=true`) when a receipt is present, then delete that expense in the UI. Do not leave the CoS-created expense in the account.
 
 ```json
 {
@@ -442,7 +444,7 @@ Use the operator-supplied amount and a real past-or-today `start_date` later tha
 }
 ```
 
-Pass: upload returns receipt `url` / `file_name` / `file_size` / `content_type`. Delete returns `receipt: null`. Skip both in the morning bar.
+Pass: upload returns receipt `url` / `file_name` / `file_size` / `content_type`. Delete returns `receipt: null`. Operator then deletes **that** throwaway expense in the Harvest UI. Skip both tools in the morning bar.
 
 ### Unit-only (gated) / Mike-confirm procedure
 

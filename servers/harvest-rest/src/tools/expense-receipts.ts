@@ -1,4 +1,6 @@
+import { lookup as dnsLookup } from "node:dns/promises";
 import { readFile, stat } from "node:fs/promises";
+import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
 
 import { z } from "zod";
@@ -86,9 +88,118 @@ export type UploadReceiptIo = {
   /** Used only for `url` sources. Never send Harvest Authorization or Harvest-Account-Id. */
   fetchUrl?: typeof fetch;
   readLocalFile?: (filePath: string, maxBytes: number) => Promise<Uint8Array>;
+  /** Resolve hostname to addresses before fetch. Used to reject private/loopback destinations. */
+  lookupIps?: (hostname: string) => Promise<string[]>;
   timeoutMs?: number;
   signal?: AbortSignal;
 };
+
+const BLOCKED_DESTINATIONS = new BlockList();
+BLOCKED_DESTINATIONS.addSubnet("0.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("10.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("100.64.0.0", 10, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("127.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("169.254.0.0", 16, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("172.16.0.0", 12, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("192.168.0.0", 16, "ipv4");
+BLOCKED_DESTINATIONS.addAddress("::", "ipv6");
+BLOCKED_DESTINATIONS.addAddress("::1", "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("fc00::", 7, "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("fe80::", 10, "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("ff00::", 8, "ipv6");
+
+const MAX_CONTENT_DISPOSITION_CHARS = 1024;
+
+function blockedDestinationError(hostname: string): Error {
+  return new Error(
+    `Receipt URL host is not allowed (${hostname}). Loopback, private, link-local, unique-local, and metadata addresses are rejected on the initial URL and every redirect.`,
+  );
+}
+
+function ipv4MappedAddress(address: string): string | undefined {
+  const lower = address.toLowerCase();
+  if (!lower.startsWith("::ffff:")) {
+    return undefined;
+  }
+  const rest = address.slice("::ffff:".length);
+  if (isIP(rest) === 4) {
+    return rest;
+  }
+  const halves = rest.split(":");
+  if (halves.length === 2 && halves.every((part) => /^[0-9a-fA-F]{1,4}$/.test(part))) {
+    const high = Number.parseInt(halves[0]!, 16);
+    const low = Number.parseInt(halves[1]!, 16);
+    return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+  }
+  return undefined;
+}
+
+export function isBlockedReceiptIp(address: string): boolean {
+  const mapped = ipv4MappedAddress(address);
+  if (mapped !== undefined) {
+    return isBlockedReceiptIp(mapped);
+  }
+  const version = isIP(address);
+  if (version === 4) {
+    return BLOCKED_DESTINATIONS.check(address, "ipv4");
+  }
+  if (version === 6) {
+    return BLOCKED_DESTINATIONS.check(address, "ipv6");
+  }
+  return true;
+}
+
+export function isBlockedReceiptHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "metadata.google.internal" || host.endsWith(".metadata.google.internal")) {
+    return true;
+  }
+  return false;
+}
+
+export async function defaultLookupIps(hostname: string): Promise<string[]> {
+  const records = await dnsLookup(hostname, { all: true, verbatim: true });
+  return records.map((record) => record.address);
+}
+
+/**
+ * Reject loopback / private / link-local / unique-local / metadata destinations
+ * before connecting. Native fetch still resolves DNS at connect time (no socket pin).
+ */
+export async function assertPublicReceiptUrl(
+  url: URL,
+  lookupIps: (hostname: string) => Promise<string[]> = defaultLookupIps,
+): Promise<void> {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  if (hostname.length === 0) {
+    throw new Error("url must include a hostname.");
+  }
+  if (isBlockedReceiptHostname(hostname)) {
+    throw blockedDestinationError(hostname);
+  }
+  if (isIP(hostname) !== 0) {
+    if (isBlockedReceiptIp(hostname)) {
+      throw blockedDestinationError(hostname);
+    }
+    return;
+  }
+  let addresses: string[];
+  try {
+    addresses = await lookupIps(hostname);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Receipt URL host could not be resolved (${hostname}): ${message}`);
+  }
+  if (addresses.length === 0 || addresses.some((address) => isBlockedReceiptIp(address))) {
+    throw blockedDestinationError(hostname);
+  }
+}
 
 export function extensionForReceiptType(type: ReceiptContentType): string {
   switch (type) {
@@ -226,7 +337,7 @@ export function sanitizeReceiptFilename(raw: string | undefined, type: ReceiptCo
 }
 
 export function filenameFromContentDisposition(header: string | null | undefined): string | undefined {
-  if (header === null || header === undefined) {
+  if (header === null || header === undefined || header.length > MAX_CONTENT_DISPOSITION_CHARS) {
     return undefined;
   }
   const encoded = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(header);
@@ -238,7 +349,8 @@ export function filenameFromContentDisposition(header: string | null | undefined
       return value;
     }
   }
-  const plain = /filename\s*=\s*("(?:\\.|[^"])*"|[^;]+)/i.exec(header);
+  // Quoted class excludes both `"` and `\` so `\\.` and the class are disjoint (no ReDoS).
+  const plain = /filename\s*=\s*("(?:\\.|[^"\\])*"|[^;]+)/i.exec(header);
   if (!plain?.[1]) {
     return undefined;
   }
@@ -363,6 +475,7 @@ async function downloadReceiptFromUrl(
     timeoutMs: number;
     signal?: AbortSignal;
     maxBytes: number;
+    lookupIps: (hostname: string) => Promise<string[]>;
   },
 ): Promise<DownloadedReceipt> {
   throwIfAborted(options.signal);
@@ -371,6 +484,7 @@ async function downloadReceiptFromUrl(
   const maxAttempts = MAX_RECEIPT_REDIRECTS + 1;
   for (let hop = 0; hop < maxAttempts; hop += 1) {
     throwIfAborted(options.signal);
+    await assertPublicReceiptUrl(current, options.lookupIps);
     const response = await fetchUrlHop(options.fetchImpl, current, options.timeoutMs, options.signal, async (res) => {
       if (isRedirectStatus(res.status)) {
         const location = res.headers.get("location");
@@ -542,6 +656,7 @@ export async function uploadExpenseReceipt(
       timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       signal: io.signal,
       maxBytes,
+      lookupIps: io.lookupIps ?? defaultLookupIps,
     });
     bytes = downloaded.bytes;
     filenameHint = downloaded.filenameHint;

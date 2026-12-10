@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  assertPublicReceiptUrl,
   deleteExpenseReceipt,
   deleteExpenseReceiptInputSchema,
   filenameFromContentDisposition,
+  isBlockedReceiptIp,
   MAX_RECEIPT_BYTES,
   pickReceiptMetadata,
   sanitizeReceiptFilename,
@@ -16,6 +18,8 @@ import {
   uploadExpenseReceiptInputSchema,
 } from "../src/tools/expense-receipts.js";
 import { createMockClient } from "./helpers.js";
+
+const publicLookup = async (): Promise<string[]> => ["203.0.113.10"];
 
 const JPEG = Uint8Array.from([
   0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
@@ -243,7 +247,7 @@ describe("upload_expense_receipt", () => {
     const result = await uploadExpenseReceipt(
       client,
       uploadExpenseReceiptInputSchema.parse({ expense_id: 15296442, url: "https://sharepoint.example/guest/download" }),
-      { fetchUrl },
+      { fetchUrl, lookupIps: publicLookup },
     );
 
     assert.equal(result.receipt.file_name, "dinner.jpg");
@@ -284,9 +288,61 @@ describe("upload_expense_receipt", () => {
         uploadExpenseReceipt(client, uploadExpenseReceiptInputSchema.parse({ expense_id: 1, url: "https://cdn.example/huge.jpg" }), {
           fetchUrl: async () =>
             new Response(null, { status: 200, headers: { "Content-Length": String(MAX_RECEIPT_BYTES + 1) } }),
+          lookupIps: publicLookup,
         }),
       /8 MB/,
     );
+    assert.equal(requests.length, 0);
+  });
+
+  it("rejects loopback, private, and metadata URL destinations before fetching", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let fetched = false;
+    const fetchUrl: typeof fetch = async () => {
+      fetched = true;
+      return new Response(JPEG);
+    };
+    for (const url of [
+      "http://127.0.0.1/receipt.jpg",
+      "http://169.254.169.254/latest/meta-data",
+      "http://10.0.0.8/receipt.jpg",
+      "http://localhost/receipt.jpg",
+    ]) {
+      fetched = false;
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(client, uploadExpenseReceiptInputSchema.parse({ expense_id: 1, url }), {
+            fetchUrl,
+            lookupIps: publicLookup,
+          }),
+        /not allowed/,
+      );
+      assert.equal(fetched, false);
+    }
+    assert.equal(requests.length, 0);
+  });
+
+  it("rejects a redirect to a loopback address without fetching that hop", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const fetched: string[] = [];
+    const fetchUrl: typeof fetch = async (input) => {
+      const url = requestUrl(input);
+      fetched.push(url);
+      if (url === "https://cdn.example/go") {
+        return new Response(null, { status: 302, headers: { Location: "http://127.0.0.1/secret.pdf" } });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    };
+    await assert.rejects(
+      () =>
+        uploadExpenseReceipt(
+          client,
+          uploadExpenseReceiptInputSchema.parse({ expense_id: 1, url: "https://cdn.example/go" }),
+          { fetchUrl, lookupIps: publicLookup },
+        ),
+      /not allowed/,
+    );
+    assert.deepEqual(fetched, ["https://cdn.example/go"]);
     assert.equal(requests.length, 0);
   });
 
@@ -349,9 +405,38 @@ describe("receipt metadata helpers", () => {
     assert.equal(sanitizeReceiptFilename("../../etc/passwd.png", "image/png"), "passwd.png");
     assert.equal(sanitizeReceiptFilename(undefined, "application/pdf"), "receipt.pdf");
     assert.equal(filenameFromContentDisposition('attachment; filename="onedrive.jpg"'), "onedrive.jpg");
+    assert.equal(filenameFromContentDisposition('attachment; filename="a\\"b.pdf"'), 'a"b.pdf');
     assert.equal(
       filenameFromContentDisposition("attachment; filename*=UTF-8''caf%C3%A9.pdf"),
       "café.pdf",
+    );
+  });
+
+  it("parses an unclosed quoted filename without exponential backtracking", () => {
+    const header = `attachment; filename="${"\\".repeat(48)}`;
+    const started = Date.now();
+    filenameFromContentDisposition(header);
+    assert.ok(Date.now() - started < 100);
+  });
+});
+
+describe("receipt URL destination checks", () => {
+  it("blocks loopback, RFC1918, link-local, and IPv4-mapped loopback", () => {
+    assert.equal(isBlockedReceiptIp("127.0.0.1"), true);
+    assert.equal(isBlockedReceiptIp("10.1.2.3"), true);
+    assert.equal(isBlockedReceiptIp("192.168.0.1"), true);
+    assert.equal(isBlockedReceiptIp("169.254.169.254"), true);
+    assert.equal(isBlockedReceiptIp("::1"), true);
+    assert.equal(isBlockedReceiptIp("::ffff:127.0.0.1"), true);
+    assert.equal(isBlockedReceiptIp("8.8.8.8"), false);
+    assert.equal(isBlockedReceiptIp("203.0.113.10"), false);
+  });
+
+  it("rejects a hostname that resolves to a private address", async () => {
+    await assert.rejects(
+      () =>
+        assertPublicReceiptUrl(new URL("https://intranet.example/receipt.jpg"), async () => ["10.0.0.5"]),
+      /not allowed/,
     );
   });
 });
