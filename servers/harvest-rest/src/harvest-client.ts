@@ -223,7 +223,7 @@ export function parseRetryAfterMs(header: string | null | undefined, nowMs: numb
 export function harvestStatusHint(status: number): string {
   switch (status) {
     case 400:
-      return "Bad Request. Harvest requires User-Agent = integration app name + author contact link or email (https://help.getharvest.com/api-v2/introduction/overview/general/). GET parameters belong in the query string; POST/PATCH JSON bodies require Content-Type: application/json.";
+      return "Bad Request. Harvest requires User-Agent = integration app name + author contact link or email (https://help.getharvest.com/api-v2/introduction/overview/general/). GET parameters belong in the query string; POST/PATCH JSON bodies require Content-Type: application/json; expense receipt uploads use multipart/form-data.";
     case 403:
       return "Forbidden. The object was found but this token's user is not allowed to perform the request.";
     case 404:
@@ -320,8 +320,11 @@ export class HarvestClient {
       Accept: "application/json",
     };
 
-    let serializedBody: string | undefined;
-    if (init.body !== undefined) {
+    let serializedBody: string | FormData | undefined;
+    if (init.body instanceof FormData) {
+      // fetch sets multipart/form-data; boundary=… — do not set Content-Type.
+      serializedBody = init.body;
+    } else if (init.body !== undefined) {
       headers["Content-Type"] = "application/json";
       serializedBody = JSON.stringify(init.body);
     }

@@ -88,7 +88,7 @@ cd servers/harvest-rest && npm test
    - Cursor Settings → MCP → `harvest-rest` → environment: `HARVEST_ACCESS_TOKEN`, `HARVEST_ACCOUNT_ID`, `HARVEST_USER_AGENT`
    - or a **user-local** `~/.cursor/mcp.json` (never commit) with the same `env` keys and `command`/`args` pointing at this repo’s `servers/harvest-rest/dist/index.js`
    - or launch Cursor from a shell that already exported those variables (host may inherit them)
-5. Confirm **one** `harvest-rest` server (not a second stdio package). Tools must include all **28** names in `REST_TOOL_NAMES` (P0 invoice/rates + P1 cost rates/categories + P2 estimates including write/messages).
+5. Confirm **one** `harvest-rest` server (not a second stdio package). Tools must include all **30** names in `REST_TOOL_NAMES` (P0 invoice/rates + P1 cost rates/categories + P2 estimates including write/messages + expense receipt upload/delete).
 
 Leave `DANGEROUS_SEND` unset. If it was previously set in Cursor MCP env, remove it and reload MCP before smoke.
 
@@ -110,9 +110,9 @@ These fail for different reasons. Do not treat a tool error as “the server is 
 
 ## Pre-publish live smoke matrix
 
-**Source of truth for Marketplace republish of 0.4.0 (not a publish).** Harvest CoS must prove every harvest-rest tool that is safe without **Mike GO**. Run tools **through harvest-rest MCP in Cursor**, not only raw REST/curl or `npm test`.
+**Source of truth for Marketplace republish of 0.5.0 (not a publish).** Harvest CoS must prove every harvest-rest tool that is safe without **Mike GO**. Run tools **through harvest-rest MCP in Cursor**, not only raw REST/curl or `npm test`.
 
-`REST_TOOL_NAMES` is 28 tools. Each row is one of:
+`REST_TOOL_NAMES` is 30 tools. Each row is one of:
 
 | Tag | Meaning |
 | --- | --- |
@@ -134,12 +134,12 @@ Automated `test/e2e-live.test.ts` remains a **subset** (throwaway `update_invoic
 | Count | Tag |
 | ---: | --- |
 | 24 | Required live |
-| 2 | Optional live |
+| 4 | Optional live |
 | 2 | Unit-only (gated) |
 
 `create_invoice_message` and `create_estimate_message` send/email paths stay **Unit-only (gated)** even though the same tools’ non-send events are Required live when a matching-state throwaway exists.
 
-### Matrix (all 28)
+### Matrix (all 30)
 
 | Tool | Tag | Live bar |
 | --- | --- | --- |
@@ -171,6 +171,8 @@ Automated `test/e2e-live.test.ts` remains a **subset** (throwaway `update_invoic
 | `create_estimate_message` | Required live (non-send) / Unit-only (send) | Non-send `event_type` only when the throwaway is already in the matching state. Never omit `event_type`. Never `event_type=send`. |
 | `delete_estimate_message` | Required live | Cleanup of a message CoS created (`confirm=true`). Skip if none created. |
 | `update_project_user_assignment` | Unit-only (gated) | Mike-confirm procedure only |
+| `upload_expense_receipt` | Optional live | Throwaway expense only; local test JPEG or a mock http(s) URL. Skip in morning smoke. |
+| `delete_expense_receipt` | Optional live | Cleanup of that receipt (`confirm=true`) if CoS uploaded one |
 
 ### Morning run (Required live) — MCP callbook
 
@@ -423,6 +425,24 @@ Skip these unless an operator can undo them on the M2 internal account. Not requ
 ```
 
 Use the operator-supplied amount and a real past-or-today `start_date` later than the latest listed rate. Do not omit `start_date`. Do not use a matching or earlier `start_date`. Do not publish the amount.
+
+**`upload_expense_receipt` / `delete_expense_receipt`** — only on a **throwaway** expense on the M2 internal account (create via official `create_expense` if needed). Use a tiny local JPEG the harvest-rest process can read, or an http(s) URL that returns JPEG/PNG/GIF/HEIC/PDF bytes. Do not forward tokens. Do not touch production receipts. CI covers this with mocked HTTP only.
+
+```json
+{
+  "name": "upload_expense_receipt",
+  "arguments": { "expense_id": 0, "file_path": "/tmp/cos-smoke-receipt.jpg" }
+}
+```
+
+```json
+{
+  "name": "delete_expense_receipt",
+  "arguments": { "expense_id": 0, "confirm": true }
+}
+```
+
+Pass: upload returns receipt `url` / `file_name` / `file_size` / `content_type`. Delete returns `receipt: null`. Skip both in the morning bar.
 
 ### Unit-only (gated) / Mike-confirm procedure
 

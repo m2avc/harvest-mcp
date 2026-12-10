@@ -67,6 +67,13 @@ import {
 } from "./tools/invoice-item-categories.js";
 import { deleteInvoice, deleteInvoiceInputSchema, updateInvoice, updateInvoiceInputSchema } from "./tools/invoices.js";
 import {
+  deleteExpenseReceipt,
+  deleteExpenseReceiptInputSchema,
+  uploadExpenseReceipt,
+  uploadExpenseReceiptFieldsSchema,
+  uploadExpenseReceiptInputSchema,
+} from "./tools/expense-receipts.js";
+import {
   updateProjectUserAssignment,
   updateProjectUserAssignmentInputSchema,
 } from "./tools/user-assignments.js";
@@ -100,6 +107,8 @@ export const REST_TOOL_NAMES = [
   "create_estimate_message",
   "delete_estimate_message",
   "update_project_user_assignment",
+  "upload_expense_receipt",
+  "delete_expense_receipt",
 ] as const;
 
 export type RestToolName = (typeof REST_TOOL_NAMES)[number];
@@ -118,7 +127,8 @@ function toolClient(client: HarvestClient, extra: { signal: AbortSignal }): Harv
 
 /**
  * Registers Harvest REST v2 tools that the official remote MCP does not expose.
- * Invoice + rates + invoice item categories + estimates (including write/messages).
+ * Invoice + rates + invoice item categories + estimates (including write/messages)
+ * + expense receipt multipart upload/delete.
  * Do not add a second stdio server.
  */
 export function registerHarvestRestTools(server: McpServer, client: HarvestClient): void {
@@ -427,5 +437,32 @@ export function registerHarvestRestTools(server: McpServer, client: HarvestClien
       inputSchema: updateProjectUserAssignmentInputSchema,
     },
     async (args, extra) => runTool(() => updateProjectUserAssignment(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "upload_expense_receipt",
+    {
+      title: "Upload expense receipt",
+      description:
+        "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+      inputSchema: uploadExpenseReceiptFieldsSchema,
+    },
+    async (args, extra) =>
+      runTool(() =>
+        uploadExpenseReceipt(toolClient(client, extra), uploadExpenseReceiptInputSchema.parse(args), {
+          signal: extra.signal,
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "delete_expense_receipt",
+    {
+      title: "Delete expense receipt",
+      description:
+        "PATCH /v2/expenses/{EXPENSE_ID} with delete_receipt=true. Removes the attached receipt. Requires confirm=true after explicit user confirmation.",
+      inputSchema: deleteExpenseReceiptInputSchema,
+    },
+    async (args, extra) => runTool(() => deleteExpenseReceipt(toolClient(client, extra), args.expense_id)),
   );
 }

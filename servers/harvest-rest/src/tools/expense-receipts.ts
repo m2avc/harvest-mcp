@@ -1,0 +1,593 @@
+import { readFile, stat } from "node:fs/promises";
+import { basename } from "node:path";
+
+import { z } from "zod";
+
+import {
+  abortError,
+  DEFAULT_TIMEOUT_MS,
+  isAbortError,
+  throwIfAborted,
+  type HarvestClient,
+} from "../harvest-client.js";
+
+/** Harvest API v2 does not document a receipt size cap; 8 MB is a local sanity limit. */
+export const MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
+export const MAX_RECEIPT_REDIRECTS = 10;
+
+export const RECEIPT_CONTENT_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/heic",
+  "application/pdf",
+] as const;
+
+export type ReceiptContentType = (typeof RECEIPT_CONTENT_TYPES)[number];
+
+const receiptContentTypeSchema = z.enum(RECEIPT_CONTENT_TYPES);
+
+const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"]);
+const HEIF_CONTAINER_BRANDS = new Set(["mif1", "msf1", "miaf"]);
+
+/** Plain ZodObject for MCP SDK introspection (`registerTool` inputSchema). */
+export const uploadExpenseReceiptFieldsSchema = z
+  .object({
+    expense_id: z.coerce.number().int().positive(),
+    file_path: z.string().min(1).optional(),
+    url: z.string().min(1).optional(),
+    filename: z.string().min(1).max(255).optional(),
+    content_type: receiptContentTypeSchema.optional(),
+  })
+  .strict();
+
+/** Refined schema — run in the tool handler, not as `inputSchema`. */
+export const uploadExpenseReceiptInputSchema = uploadExpenseReceiptFieldsSchema.superRefine((value, ctx) => {
+  const hasPath = value.file_path !== undefined;
+  const hasUrl = value.url !== undefined;
+  if (hasPath === hasUrl) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message:
+        "Provide exactly one receipt source: file_path (a local file readable by the harvest-rest process) or url (http/https). Do not pass both.",
+      path: hasPath ? ["url"] : ["file_path"],
+    });
+  }
+});
+
+export const deleteExpenseReceiptInputSchema = z
+  .object({
+    expense_id: z.coerce.number().int().positive(),
+    confirm: z.literal(true),
+  })
+  .strict();
+
+export type UploadExpenseReceiptInput = z.infer<typeof uploadExpenseReceiptInputSchema>;
+export type DeleteExpenseReceiptInput = z.infer<typeof deleteExpenseReceiptInputSchema>;
+
+export type ExpenseReceiptMetadata = {
+  url: string | null;
+  file_name: string | null;
+  file_size: number | null;
+  content_type: string | null;
+};
+
+export type UploadExpenseReceiptResult = {
+  expense_id: number;
+  receipt: ExpenseReceiptMetadata;
+};
+
+export type DeleteExpenseReceiptResult = {
+  expense_id: number;
+  receipt: null;
+};
+
+export type UploadReceiptIo = {
+  /** Used only for `url` sources. Never send Harvest Authorization or Harvest-Account-Id. */
+  fetchUrl?: typeof fetch;
+  readLocalFile?: (filePath: string, maxBytes: number) => Promise<Uint8Array>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+};
+
+export function extensionForReceiptType(type: ReceiptContentType): string {
+  switch (type) {
+    case "image/jpeg":
+      return "jpg";
+    case "image/png":
+      return "png";
+    case "image/gif":
+      return "gif";
+    case "image/heic":
+      return "heic";
+    case "application/pdf":
+      return "pdf";
+    default: {
+      const _never: never = type;
+      return _never;
+    }
+  }
+}
+
+function bytesStartWith(bytes: Uint8Array, signature: readonly number[]): boolean {
+  if (bytes.length < signature.length) {
+    return false;
+  }
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[i] !== signature[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readFourCc(bytes: Uint8Array, offset: number): string | undefined {
+  if (offset + 4 > bytes.length) {
+    return undefined;
+  }
+  return String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
+}
+
+function ftypBrands(bytes: Uint8Array): string[] {
+  // ISO BMFF: size (4) + 'ftyp' (4) + major_brand (4) + minor_version (4) + compatible_brands[]
+  if (bytes.length < 12 || readFourCc(bytes, 4) !== "ftyp") {
+    return [];
+  }
+  const boxSize = (bytes[0]! << 24) | (bytes[1]! << 16) | (bytes[2]! << 8) | bytes[3]!;
+  const end = boxSize === 0 ? bytes.length : Math.min(bytes.length, boxSize);
+  const brands: string[] = [];
+  const major = readFourCc(bytes, 8);
+  if (major) {
+    brands.push(major);
+  }
+  for (let offset = 16; offset + 4 <= end; offset += 4) {
+    const brand = readFourCc(bytes, offset);
+    if (brand) {
+      brands.push(brand);
+    }
+  }
+  return brands;
+}
+
+function isHeicFtyp(bytes: Uint8Array): boolean {
+  const brands = ftypBrands(bytes);
+  if (brands.length === 0) {
+    return false;
+  }
+  if (brands.some((brand) => brand === "avif" || brand === "avis")) {
+    return false;
+  }
+  if (brands.some((brand) => HEIC_BRANDS.has(brand))) {
+    return true;
+  }
+  // Generic HEIF containers (mif1/msf1/miaf) without an AVIF brand are treated as HEIC/HEIF.
+  return brands.some((brand) => HEIF_CONTAINER_BRANDS.has(brand));
+}
+
+/**
+ * Detect JPEG / PNG / GIF / HEIC / PDF from magic bytes. Do not use the filename extension.
+ */
+export function sniffReceiptContentType(bytes: Uint8Array): ReceiptContentType | undefined {
+  if (bytes.length < 12) {
+    return undefined;
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (bytesStartWith(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    return "image/png";
+  }
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
+    return "application/pdf";
+  }
+  // PDF may start with a UTF-8 BOM or a few whitespace bytes.
+  let pdfOffset = 0;
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    pdfOffset = 3;
+  }
+  while (pdfOffset < Math.min(bytes.length, 1024) && bytes[pdfOffset]! <= 0x20) {
+    pdfOffset += 1;
+  }
+  if (
+    pdfOffset > 0 &&
+    bytes[pdfOffset] === 0x25 &&
+    bytes[pdfOffset + 1] === 0x50 &&
+    bytes[pdfOffset + 2] === 0x44 &&
+    bytes[pdfOffset + 3] === 0x46
+  ) {
+    return "application/pdf";
+  }
+  if (isHeicFtyp(bytes)) {
+    return "image/heic";
+  }
+  return undefined;
+}
+
+export function sanitizeReceiptFilename(raw: string | undefined, type: ReceiptContentType): string {
+  const fallback = `receipt.${extensionForReceiptType(type)}`;
+  if (raw === undefined) {
+    return fallback;
+  }
+  const base = basename(raw.replace(/\\/g, "/")).replace(/[\u0000-\u001f]/g, "").trim();
+  if (base.length === 0 || base === "." || base === "..") {
+    return fallback;
+  }
+  return base.slice(0, 255);
+}
+
+export function filenameFromContentDisposition(header: string | null | undefined): string | undefined {
+  if (header === null || header === undefined) {
+    return undefined;
+  }
+  const encoded = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(header);
+  if (encoded?.[1]) {
+    const value = encoded[1].trim().replace(/^["']|["']$/g, "");
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+  const plain = /filename\s*=\s*("(?:\\.|[^"])*"|[^;]+)/i.exec(header);
+  if (!plain?.[1]) {
+    return undefined;
+  }
+  return plain[1].trim().replace(/^["']|["']$/g, "").replace(/\\"/g, '"');
+}
+
+export function safeUrlForError(url: URL): string {
+  return `${url.origin}${url.pathname}`;
+}
+
+export function assertHttpUrl(value: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("url must be an absolute http or https URL.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
+  }
+  if (parsed.hostname.length === 0) {
+    throw new Error("url must include a hostname.");
+  }
+  return parsed;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+async function cancelBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Ignore cancel failures on already-consumed or mocked bodies.
+  }
+}
+
+async function readResponseBytesCapped(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const lengthHeader = response.headers.get("content-length");
+  if (lengthHeader !== null && /^\d+$/.test(lengthHeader.trim())) {
+    const declared = Number(lengthHeader.trim());
+    if (declared > maxBytes) {
+      await cancelBody(response);
+      throw receiptTooLargeError(declared, maxBytes);
+    }
+  }
+
+  if (response.body === null) {
+    const buffer = new Uint8Array(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      throw receiptTooLargeError(buffer.byteLength, maxBytes);
+    }
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (value === undefined) {
+      continue;
+    }
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw receiptTooLargeError(total, maxBytes);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function receiptTooLargeError(actual: number, maxBytes: number): Error {
+  return new Error(
+    `Receipt is ${actual} bytes; maximum allowed is ${maxBytes} bytes (8 MB). Harvest API v2 does not document a receipt size limit.`,
+  );
+}
+
+function receiptTypeError(): Error {
+  return new Error(
+    `Receipt must be JPEG, PNG, GIF, HEIC, or PDF (detected from file bytes, not the file extension). Allowed content types: ${RECEIPT_CONTENT_TYPES.join(", ")}.`,
+  );
+}
+
+export async function defaultReadLocalFile(filePath: string, maxBytes: number): Promise<Uint8Array> {
+  let fileStat;
+  try {
+    fileStat = await stat(filePath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Cannot read receipt file_path (${filePath}): ${message}`);
+  }
+  if (!fileStat.isFile()) {
+    throw new Error(`file_path must point to a regular file readable by the harvest-rest process (${filePath}).`);
+  }
+  if (fileStat.size > maxBytes) {
+    throw receiptTooLargeError(fileStat.size, maxBytes);
+  }
+  return new Uint8Array(await readFile(filePath));
+}
+
+type DownloadedReceipt = {
+  bytes: Uint8Array;
+  filenameHint: string | undefined;
+};
+
+async function downloadReceiptFromUrl(
+  sourceUrl: string,
+  options: {
+    fetchImpl: typeof fetch;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    maxBytes: number;
+  },
+): Promise<DownloadedReceipt> {
+  throwIfAborted(options.signal);
+  let current = assertHttpUrl(sourceUrl);
+
+  const maxAttempts = MAX_RECEIPT_REDIRECTS + 1;
+  for (let hop = 0; hop < maxAttempts; hop += 1) {
+    throwIfAborted(options.signal);
+    const response = await fetchUrlHop(options.fetchImpl, current, options.timeoutMs, options.signal, async (res) => {
+      if (isRedirectStatus(res.status)) {
+        const location = res.headers.get("location");
+        await cancelBody(res);
+        if (location === null || location.trim().length === 0) {
+          throw new Error(`Receipt URL redirected without a Location header (${safeUrlForError(current)}).`);
+        }
+        let next: URL;
+        try {
+          next = new URL(location, current);
+        } catch {
+          throw new Error(`Receipt URL redirected to an invalid Location (${safeUrlForError(current)}).`);
+        }
+        if (next.protocol !== "http:" && next.protocol !== "https:") {
+          throw new Error(
+            `Receipt URL redirected to a non-http(s) Location (${next.protocol}). Auth headers are never forwarded.`,
+          );
+        }
+        return { kind: "redirect" as const, next };
+      }
+      if (!res.ok) {
+        await cancelBody(res);
+        throw new Error(`Receipt URL returned HTTP ${res.status} (${safeUrlForError(current)}).`);
+      }
+      const filenameHint =
+        filenameFromContentDisposition(res.headers.get("content-disposition")) ?? filenameFromPathname(current.pathname);
+      const bytes = await readResponseBytesCapped(res, options.maxBytes);
+      return { kind: "body" as const, bytes, filenameHint };
+    });
+
+    if (response.kind === "redirect") {
+      current = response.next;
+      continue;
+    }
+    return { bytes: response.bytes, filenameHint: response.filenameHint };
+  }
+
+  throw new Error(`Receipt URL exceeded ${MAX_RECEIPT_REDIRECTS} redirects (${safeUrlForError(current)}).`);
+}
+
+function filenameFromPathname(pathname: string): string | undefined {
+  const base = basename(pathname);
+  if (base.length === 0 || base === "/" || base === "." || base === "..") {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(base);
+  } catch {
+    return base;
+  }
+}
+
+/**
+ * Timeout stays armed until `onResponse` settles so a slow body cannot hang
+ * after headers arrive. Caller AbortSignal is combined with the timeout.
+ * No Harvest Authorization / Harvest-Account-Id headers are sent.
+ */
+async function fetchUrlHop<T>(
+  fetchImpl: typeof fetch,
+  url: URL,
+  timeoutMs: number,
+  external: AbortSignal | undefined,
+  onResponse: (response: Response) => Promise<T>,
+): Promise<T> {
+  const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const controller = new AbortController();
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+
+  if (external !== undefined) {
+    if (external.aborted) {
+      controller.abort();
+    } else {
+      external.addEventListener("abort", onExternalAbort);
+    }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (useTimeout) {
+    timer = setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  try {
+    const response = await fetchImpl(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        Accept: "*/*",
+      },
+      signal: controller.signal,
+    });
+    return await onResponse(response);
+  } catch (error) {
+    if (isAbortError(error)) {
+      if (external?.aborted) {
+        throw abortError();
+      }
+      throw new Error(`Receipt URL fetch timed out after ${timeoutMs}ms (${safeUrlForError(url)}).`);
+    }
+    throw error;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    external?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+function resolveSniffedType(bytes: Uint8Array, declared?: ReceiptContentType): ReceiptContentType {
+  const sniffed = sniffReceiptContentType(bytes);
+  if (sniffed === undefined) {
+    throw receiptTypeError();
+  }
+  if (declared !== undefined && declared !== sniffed) {
+    throw new Error(
+      `Declared content_type ${declared} does not match sniffed type ${sniffed}. Type is taken from file bytes, not the extension or caller hint.`,
+    );
+  }
+  return sniffed;
+}
+
+export function pickReceiptMetadata(expense: unknown): ExpenseReceiptMetadata | null {
+  if (expense === null || typeof expense !== "object") {
+    return null;
+  }
+  const receipt = (expense as { receipt?: unknown }).receipt;
+  if (receipt === null || receipt === undefined) {
+    return null;
+  }
+  if (typeof receipt !== "object") {
+    return null;
+  }
+  const rec = receipt as Record<string, unknown>;
+  return {
+    url: typeof rec.url === "string" ? rec.url : null,
+    file_name: typeof rec.file_name === "string" ? rec.file_name : null,
+    file_size: typeof rec.file_size === "number" ? rec.file_size : null,
+    content_type: typeof rec.content_type === "string" ? rec.content_type : null,
+  };
+}
+
+export async function uploadExpenseReceipt(
+  client: HarvestClient,
+  input: UploadExpenseReceiptInput,
+  io: UploadReceiptIo = {},
+): Promise<UploadExpenseReceiptResult> {
+  throwIfAborted(io.signal);
+
+  const maxBytes = MAX_RECEIPT_BYTES;
+  let bytes: Uint8Array;
+  let filenameHint: string | undefined;
+
+  if (input.file_path !== undefined && input.url !== undefined) {
+    throw new Error(
+      "Provide exactly one receipt source: file_path (a local file readable by the harvest-rest process) or url (http/https). Do not pass both.",
+    );
+  }
+
+  if (input.file_path !== undefined) {
+    const readLocal = io.readLocalFile ?? defaultReadLocalFile;
+    bytes = await readLocal(input.file_path, maxBytes);
+    filenameHint = basename(input.file_path);
+  } else if (input.url !== undefined) {
+    const downloaded = await downloadReceiptFromUrl(input.url, {
+      fetchImpl: io.fetchUrl ?? fetch,
+      timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      signal: io.signal,
+      maxBytes,
+    });
+    bytes = downloaded.bytes;
+    filenameHint = downloaded.filenameHint;
+  } else {
+    throw new Error(
+      "Provide exactly one receipt source: file_path (a local file readable by the harvest-rest process) or url (http/https).",
+    );
+  }
+
+  if (bytes.byteLength > maxBytes) {
+    throw receiptTooLargeError(bytes.byteLength, maxBytes);
+  }
+
+  const type = resolveSniffedType(bytes, input.content_type);
+  const filename = sanitizeReceiptFilename(input.filename ?? filenameHint, type);
+  const form = new FormData();
+  form.append("receipt", new File([bytes], filename, { type }));
+
+  const expense = await client.request<unknown>({
+    method: "PATCH",
+    path: `/expenses/${input.expense_id}`,
+    body: form,
+  });
+
+  const receipt = pickReceiptMetadata(expense);
+  if (receipt === null) {
+    throw new Error(
+      "Harvest accepted the receipt upload but the updated expense has no receipt metadata (url, file_name, file_size, content_type).",
+    );
+  }
+
+  return { expense_id: input.expense_id, receipt };
+}
+
+export async function deleteExpenseReceipt(
+  client: HarvestClient,
+  expenseId: number,
+): Promise<DeleteExpenseReceiptResult> {
+  const expense = await client.request<unknown>({
+    method: "PATCH",
+    path: `/expenses/${expenseId}`,
+    body: { delete_receipt: true },
+  });
+  const receipt = pickReceiptMetadata(expense);
+  if (receipt !== null) {
+    throw new Error("Harvest still returned receipt metadata after delete_receipt=true.");
+  }
+  return { expense_id: expenseId, receipt: null };
+}

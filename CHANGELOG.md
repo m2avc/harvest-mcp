@@ -9,6 +9,31 @@ Version fields that must stay equal: root `package.json`, `plugin.json`, and
 
 Do not put tokens, Account IDs, person names, or exact live rates in this file.
 
+## [0.5.0] - 2026-12-10
+
+Expense receipt attach/delete on `harvest-rest`. Official remote MCP is unchanged
+(35 tools at `https://api.harvestapp.com/mcp`; `create_expense` / `update_expense`
+still do not upload files). Do **not** treat this version bump as a Marketplace
+publish.
+
+### harvest-rest tools
+
+- `upload_expense_receipt` (`PATCH /v2/expenses/{id}` multipart `receipt`)
+  - Exactly one source: `file_path` (local file readable by the stdio process)
+    or `url` (http/https; redirects followed; no Harvest auth headers forwarded)
+  - Optional `filename`, `content_type`
+  - Magic-byte sniff: `image/jpeg`, `image/png`, `image/gif`, `image/heic`,
+    `application/pdf` (extension is not trusted)
+  - Size cap 8 MB (Harvest API v2 does not document a receipt size limit)
+  - Returns receipt metadata: `url`, `file_name`, `file_size`, `content_type`
+- `delete_expense_receipt` (`PATCH` `delete_receipt=true`; `confirm=true`)
+
+### Docs
+
+- Default User-Agent `m2avc-harvest-mcp/0.5.0 (mn@m2avc.com)` from root
+  `package.json`
+- `docs/API_V2_GAP_MATRIX.md` marks expense receipt multipart as done
+
 ## [0.4.0] - 2026-12-02
 
 Estimate write support on `harvest-rest`. Official remote MCP is unchanged (35

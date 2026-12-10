@@ -26,7 +26,7 @@ Organize work around what tools return (do not invent values):
 - `Project = { id, name, client, code, is_active, billing }`
 - `Client = { id, name, is_active }`
 - `Task = { id, name, billable_by_default }`
-- `Expense = { id, project, category, spent_date, total_cost, notes }`
+- `Expense = { id, project, category, spent_date, total_cost, notes, receipt }`
 - `Invoice = { id, client, state, line_items, amounts }`
 - `InvoiceMessage = { id, event_type, recipients, subject, body }`
 - `Estimate = { id, client, state, line_items, amounts, client_key }`
@@ -203,15 +203,17 @@ Skill: `harvest-invoices`
 | `create_estimate_message` | Email, or `event_type` send / accept / decline / re-open |
 | `delete_estimate_message` | Delete a message (`confirm=true`) |
 | `update_project_user_assignment` | PATCH assignment `use_default_rates` / `uses_default_rate` + `hourly_rate` |
+| `upload_expense_receipt` | PATCH multipart `receipt` (`file_path` **or** `url`; magic-byte sniff; 8 MB cap) |
+| `delete_expense_receipt` | PATCH `delete_receipt=true` (`confirm=true`) |
 
-These rate, category, invoice, and estimate tools live on the **same** `servers/harvest-rest` stdio server. Do not add a second stdio server.
+These rate, category, invoice, estimate, and expense-receipt tools live on the **same** `servers/harvest-rest` stdio server. Do not add a second stdio server.
 
 ## Known gaps
 
 Still not on official remote MCP or this REST server (see `docs/API_V2_GAP_MATRIX.md`):
 
 - Invoice **PDF** binary download (public client URL may still be derived from `client_key` on a retrieved invoice). Same for estimate PDFs via `client_key`.
-- Invoice item category **update/delete**; estimate item categories; expense **receipt upload** (multipart; official `update_expense` and harvest-rest do not attach files); retainers, recurring invoice admin, PTO, roles.
+- Invoice item category **update/delete**; estimate item categories; retainers, recurring invoice admin, PTO, roles. Expense **receipt attach/delete** is on harvest-rest (`upload_expense_receipt` / `delete_expense_receipt`); official `create_expense` / `update_expense` still do not attach files.
 - Project `starts_on` / `ends_on` and computed time/expense `is_locked` / `locked_reason` (official `create_project` / `update_project` may not expose dates; lock flags are not writable).
 - Harvest does not document `GET /v2/estimates/{id}/messages/new` (no estimate message preview).
 - If a needed capability is missing, use official `submit_feedback` rather than inventing a workaround that mutates data incorrectly.

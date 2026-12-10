@@ -14,6 +14,7 @@ export type RecordedRequest = {
   headers: Record<string, string>;
   bodyText: string | undefined;
   bodyJson: unknown;
+  formData: FormData | undefined;
 };
 
 export type MockResponseSpec = {
@@ -40,13 +41,16 @@ export function createMockClient(options?: MockResponseSpec & {
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const headers = Object.fromEntries(new Headers(init?.headers).entries());
-    const bodyText = typeof init?.body === "string" ? init.body : undefined;
+    const body = init?.body;
+    const formData = body instanceof FormData ? body : undefined;
+    const bodyText = typeof body === "string" ? body : undefined;
     requests.push({
       url,
       method: init?.method ?? "GET",
       headers,
       bodyText,
       bodyJson: bodyText === undefined ? undefined : JSON.parse(bodyText),
+      formData,
     });
 
     const spec = queued?.shift() ?? {
