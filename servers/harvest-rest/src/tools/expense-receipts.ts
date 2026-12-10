@@ -1,7 +1,10 @@
-import { lookup as dnsLookup } from "node:dns/promises";
+import dns, { type LookupAddress } from "node:dns";
 import { readFile, stat } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
+import { Readable } from "node:stream";
 
 import { z } from "zod";
 
@@ -84,12 +87,14 @@ export type DeleteExpenseReceiptResult = {
   receipt: null;
 };
 
+export type LookupIps = (hostname: string, signal?: AbortSignal) => Promise<string[]>;
+
 export type UploadReceiptIo = {
   /** Used only for `url` sources. Never send Harvest Authorization or Harvest-Account-Id. */
   fetchUrl?: typeof fetch;
   readLocalFile?: (filePath: string, maxBytes: number) => Promise<Uint8Array>;
-  /** Resolve hostname to addresses before fetch. Used to reject private/loopback destinations. */
-  lookupIps?: (hostname: string) => Promise<string[]>;
+  /** Resolve hostname to addresses before connect. Used to reject private/loopback destinations. */
+  lookupIps?: LookupIps;
   timeoutMs?: number;
   signal?: AbortSignal;
 };
@@ -160,19 +165,60 @@ export function isBlockedReceiptHostname(hostname: string): boolean {
   return false;
 }
 
-export async function defaultLookupIps(hostname: string): Promise<string[]> {
-  const records = await dnsLookup(hostname, { all: true, verbatim: true });
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(abortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      signal.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort);
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function defaultLookupIps(hostname: string, signal?: AbortSignal): Promise<string[]> {
+  throwIfAborted(signal);
+  const records = await raceAbort(
+    new Promise<LookupAddress[]>((resolve, reject) => {
+      dns.lookup(hostname, { all: true, verbatim: true }, (error, addresses) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(addresses);
+      });
+    }),
+    signal,
+  );
   return records.map((record) => record.address);
 }
 
 /**
  * Reject loopback / private / link-local / unique-local / metadata destinations
- * before connecting. Native fetch still resolves DNS at connect time (no socket pin).
+ * before connecting. Returns the validated addresses so the hop can pin TCP to
+ * those IPs (custom `lookup`) and keep Host / TLS SNI on the original hostname.
  */
 export async function assertPublicReceiptUrl(
   url: URL,
-  lookupIps: (hostname: string) => Promise<string[]> = defaultLookupIps,
-): Promise<void> {
+  lookupIps: LookupIps = defaultLookupIps,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  throwIfAborted(signal);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
   }
@@ -187,18 +233,22 @@ export async function assertPublicReceiptUrl(
     if (isBlockedReceiptIp(hostname)) {
       throw blockedDestinationError(hostname);
     }
-    return;
+    return [hostname];
   }
   let addresses: string[];
   try {
-    addresses = await lookupIps(hostname);
+    addresses = await raceAbort(Promise.resolve(lookupIps(hostname, signal)), signal);
   } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Receipt URL host could not be resolved (${hostname}): ${message}`);
   }
   if (addresses.length === 0 || addresses.some((address) => isBlockedReceiptIp(address))) {
     throw blockedDestinationError(hostname);
   }
+  return addresses;
 }
 
 export function extensionForReceiptType(type: ReceiptContentType): string {
@@ -471,11 +521,11 @@ type DownloadedReceipt = {
 async function downloadReceiptFromUrl(
   sourceUrl: string,
   options: {
-    fetchImpl: typeof fetch;
+    fetchImpl?: typeof fetch;
     timeoutMs: number;
     signal?: AbortSignal;
     maxBytes: number;
-    lookupIps: (hostname: string) => Promise<string[]>;
+    lookupIps: LookupIps;
   },
 ): Promise<DownloadedReceipt> {
   throwIfAborted(options.signal);
@@ -484,36 +534,42 @@ async function downloadReceiptFromUrl(
   const maxAttempts = MAX_RECEIPT_REDIRECTS + 1;
   for (let hop = 0; hop < maxAttempts; hop += 1) {
     throwIfAborted(options.signal);
-    await assertPublicReceiptUrl(current, options.lookupIps);
-    const response = await fetchUrlHop(options.fetchImpl, current, options.timeoutMs, options.signal, async (res) => {
-      if (isRedirectStatus(res.status)) {
-        const location = res.headers.get("location");
-        await cancelBody(res);
-        if (location === null || location.trim().length === 0) {
-          throw new Error(`Receipt URL redirected without a Location header (${safeUrlForError(current)}).`);
+    const response = await fetchUrlHop(
+      options.fetchImpl,
+      current,
+      options.timeoutMs,
+      options.signal,
+      options.lookupIps,
+      async (res) => {
+        if (isRedirectStatus(res.status)) {
+          const location = res.headers.get("location");
+          await cancelBody(res);
+          if (location === null || location.trim().length === 0) {
+            throw new Error(`Receipt URL redirected without a Location header (${safeUrlForError(current)}).`);
+          }
+          let next: URL;
+          try {
+            next = new URL(location, current);
+          } catch {
+            throw new Error(`Receipt URL redirected to an invalid Location (${safeUrlForError(current)}).`);
+          }
+          if (next.protocol !== "http:" && next.protocol !== "https:") {
+            throw new Error(
+              `Receipt URL redirected to a non-http(s) Location (${next.protocol}). Auth headers are never forwarded.`,
+            );
+          }
+          return { kind: "redirect" as const, next };
         }
-        let next: URL;
-        try {
-          next = new URL(location, current);
-        } catch {
-          throw new Error(`Receipt URL redirected to an invalid Location (${safeUrlForError(current)}).`);
+        if (!res.ok) {
+          await cancelBody(res);
+          throw new Error(`Receipt URL returned HTTP ${res.status} (${safeUrlForError(current)}).`);
         }
-        if (next.protocol !== "http:" && next.protocol !== "https:") {
-          throw new Error(
-            `Receipt URL redirected to a non-http(s) Location (${next.protocol}). Auth headers are never forwarded.`,
-          );
-        }
-        return { kind: "redirect" as const, next };
-      }
-      if (!res.ok) {
-        await cancelBody(res);
-        throw new Error(`Receipt URL returned HTTP ${res.status} (${safeUrlForError(current)}).`);
-      }
-      const filenameHint =
-        filenameFromContentDisposition(res.headers.get("content-disposition")) ?? filenameFromPathname(current.pathname);
-      const bytes = await readResponseBytesCapped(res, options.maxBytes);
-      return { kind: "body" as const, bytes, filenameHint };
-    });
+        const filenameHint =
+          filenameFromContentDisposition(res.headers.get("content-disposition")) ?? filenameFromPathname(current.pathname);
+        const bytes = await readResponseBytesCapped(res, options.maxBytes);
+        return { kind: "body" as const, bytes, filenameHint };
+      },
+    );
 
     if (response.kind === "redirect") {
       current = response.next;
@@ -537,16 +593,95 @@ function filenameFromPathname(pathname: string): string | undefined {
   }
 }
 
+function pinnedDnsLookup(addresses: string[]): NonNullable<https.RequestOptions["lookup"]> {
+  const entries: LookupAddress[] = addresses.map((address) => ({
+    address,
+    family: isIP(address) === 6 ? 6 : 4,
+  }));
+  return (hostname, options, callback) => {
+    const cb = typeof options === "function" ? options : callback;
+    const opts = typeof options === "function" || options === undefined ? {} : options;
+    if (typeof cb !== "function") {
+      return;
+    }
+    if (opts.all === true) {
+      cb(null, entries);
+      return;
+    }
+    const first = entries[0]!;
+    cb(null, first.address, first.family);
+  };
+}
+
+function incomingToFetchHeaders(raw: http.IncomingHttpHeaders): Headers {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(key, item);
+      }
+    } else {
+      headers.append(key, value);
+    }
+  }
+  return headers;
+}
+
 /**
- * Timeout stays armed until `onResponse` settles so a slow body cannot hang
- * after headers arrive. Caller AbortSignal is combined with the timeout.
- * No Harvest Authorization / Harvest-Account-Id headers are sent.
+ * Connect only to `addresses` already checked by `assertPublicReceiptUrl`.
+ * Host and TLS SNI stay on the original hostname so certificates still verify.
+ */
+function pinnedHttpFetch(url: URL, addresses: string[], init: RequestInit): Promise<Response> {
+  const transport = url.protocol === "https:" ? https : http;
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  const headers: http.OutgoingHttpHeaders = { Accept: "*/*" };
+  if (init.headers !== undefined) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
+  const options: https.RequestOptions = {
+    method: init.method ?? "GET",
+    agent: false,
+    lookup: pinnedDnsLookup(addresses),
+    signal: init.signal ?? undefined,
+    headers,
+  };
+  if (isIP(hostname) === 0) {
+    options.servername = hostname;
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(url, options, (res) => {
+      const body = Readable.toWeb(res) as ReadableStream<Uint8Array>;
+      resolve(
+        new Response(body, {
+          status: res.statusCode ?? 0,
+          statusText: res.statusMessage ?? "",
+          headers: incomingToFetchHeaders(res.headers),
+        }),
+      );
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/**
+ * Timeout stays armed from DNS through `onResponse` so a slow lookup, connect,
+ * or body cannot hang after headers arrive. Caller AbortSignal is combined with
+ * the timeout. No Harvest Authorization / Harvest-Account-Id headers are sent.
+ * Default hops pin TCP to the validated addresses; injected `fetchUrl` is for tests.
  */
 async function fetchUrlHop<T>(
-  fetchImpl: typeof fetch,
+  fetchImpl: typeof fetch | undefined,
   url: URL,
   timeoutMs: number,
   external: AbortSignal | undefined,
+  lookupIps: LookupIps,
   onResponse: (response: Response) => Promise<T>,
 ): Promise<T> {
   const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
@@ -571,14 +706,19 @@ async function fetchUrlHop<T>(
   }
 
   try {
-    const response = await fetchImpl(url, {
+    const addresses = await assertPublicReceiptUrl(url, lookupIps, controller.signal);
+    const requestInit: RequestInit = {
       method: "GET",
       redirect: "manual",
       headers: {
         Accept: "*/*",
       },
       signal: controller.signal,
-    });
+    };
+    const response =
+      fetchImpl === undefined
+        ? await pinnedHttpFetch(url, addresses, requestInit)
+        : await fetchImpl(url, requestInit);
     return await onResponse(response);
   } catch (error) {
     if (isAbortError(error)) {
@@ -652,7 +792,7 @@ export async function uploadExpenseReceipt(
     filenameHint = basename(input.file_path);
   } else if (input.url !== undefined) {
     const downloaded = await downloadReceiptFromUrl(input.url, {
-      fetchImpl: io.fetchUrl ?? fetch,
+      fetchImpl: io.fetchUrl,
       timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       signal: io.signal,
       maxBytes,

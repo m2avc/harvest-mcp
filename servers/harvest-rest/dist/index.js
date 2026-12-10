@@ -3728,7 +3728,7 @@ var require_schemes = __commonJS({
       urnComponent.nss = (uuidComponent.uuid || "").toLowerCase();
       return urnComponent;
     }
-    var http = (
+    var http2 = (
       /** @type {SchemeHandler} */
       {
         scheme: "http",
@@ -3737,11 +3737,11 @@ var require_schemes = __commonJS({
         serialize: httpSerialize
       }
     );
-    var https = (
+    var https2 = (
       /** @type {SchemeHandler} */
       {
         scheme: "https",
-        domainHost: http.domainHost,
+        domainHost: http2.domainHost,
         parse: httpParse,
         serialize: httpSerialize
       }
@@ -3785,8 +3785,8 @@ var require_schemes = __commonJS({
     var SCHEMES = (
       /** @type {Record<SchemeName, SchemeHandler>} */
       {
-        http,
-        https,
+        http: http2,
+        https: https2,
         ws,
         wss,
         urn,
@@ -22650,10 +22650,13 @@ async function deleteInvoice(client, invoiceId) {
 }
 
 // src/tools/expense-receipts.ts
-import { lookup as dnsLookup } from "node:dns/promises";
+import dns from "node:dns";
 import { readFile, stat } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
+import { Readable } from "node:stream";
 var MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
 var MAX_RECEIPT_REDIRECTS = 10;
 var RECEIPT_CONTENT_TYPES = [
@@ -22748,11 +22751,49 @@ function isBlockedReceiptHostname(hostname2) {
   }
   return false;
 }
-async function defaultLookupIps(hostname2) {
-  const records = await dnsLookup(hostname2, { all: true, verbatim: true });
+function raceAbort(promise, signal) {
+  if (signal === void 0) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(abortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort);
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error2) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error2);
+      }
+    );
+  });
+}
+async function defaultLookupIps(hostname2, signal) {
+  throwIfAborted(signal);
+  const records = await raceAbort(
+    new Promise((resolve, reject) => {
+      dns.lookup(hostname2, { all: true, verbatim: true }, (error2, addresses) => {
+        if (error2) {
+          reject(error2);
+          return;
+        }
+        resolve(addresses);
+      });
+    }),
+    signal
+  );
   return records.map((record2) => record2.address);
 }
-async function assertPublicReceiptUrl(url, lookupIps = defaultLookupIps) {
+async function assertPublicReceiptUrl(url, lookupIps = defaultLookupIps, signal) {
+  throwIfAborted(signal);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
   }
@@ -22767,18 +22808,22 @@ async function assertPublicReceiptUrl(url, lookupIps = defaultLookupIps) {
     if (isBlockedReceiptIp(hostname2)) {
       throw blockedDestinationError(hostname2);
     }
-    return;
+    return [hostname2];
   }
   let addresses;
   try {
-    addresses = await lookupIps(hostname2);
+    addresses = await raceAbort(Promise.resolve(lookupIps(hostname2, signal)), signal);
   } catch (error2) {
+    if (isAbortError(error2)) {
+      throw error2;
+    }
     const message = error2 instanceof Error ? error2.message : String(error2);
     throw new Error(`Receipt URL host could not be resolved (${hostname2}): ${message}`);
   }
   if (addresses.length === 0 || addresses.some((address) => isBlockedReceiptIp(address))) {
     throw blockedDestinationError(hostname2);
   }
+  return addresses;
 }
 function extensionForReceiptType(type) {
   switch (type) {
@@ -23009,35 +23054,41 @@ async function downloadReceiptFromUrl(sourceUrl, options) {
   const maxAttempts = MAX_RECEIPT_REDIRECTS + 1;
   for (let hop = 0; hop < maxAttempts; hop += 1) {
     throwIfAborted(options.signal);
-    await assertPublicReceiptUrl(current, options.lookupIps);
-    const response = await fetchUrlHop(options.fetchImpl, current, options.timeoutMs, options.signal, async (res) => {
-      if (isRedirectStatus(res.status)) {
-        const location = res.headers.get("location");
-        await cancelBody(res);
-        if (location === null || location.trim().length === 0) {
-          throw new Error(`Receipt URL redirected without a Location header (${safeUrlForError(current)}).`);
+    const response = await fetchUrlHop(
+      options.fetchImpl,
+      current,
+      options.timeoutMs,
+      options.signal,
+      options.lookupIps,
+      async (res) => {
+        if (isRedirectStatus(res.status)) {
+          const location = res.headers.get("location");
+          await cancelBody(res);
+          if (location === null || location.trim().length === 0) {
+            throw new Error(`Receipt URL redirected without a Location header (${safeUrlForError(current)}).`);
+          }
+          let next;
+          try {
+            next = new URL(location, current);
+          } catch {
+            throw new Error(`Receipt URL redirected to an invalid Location (${safeUrlForError(current)}).`);
+          }
+          if (next.protocol !== "http:" && next.protocol !== "https:") {
+            throw new Error(
+              `Receipt URL redirected to a non-http(s) Location (${next.protocol}). Auth headers are never forwarded.`
+            );
+          }
+          return { kind: "redirect", next };
         }
-        let next;
-        try {
-          next = new URL(location, current);
-        } catch {
-          throw new Error(`Receipt URL redirected to an invalid Location (${safeUrlForError(current)}).`);
+        if (!res.ok) {
+          await cancelBody(res);
+          throw new Error(`Receipt URL returned HTTP ${res.status} (${safeUrlForError(current)}).`);
         }
-        if (next.protocol !== "http:" && next.protocol !== "https:") {
-          throw new Error(
-            `Receipt URL redirected to a non-http(s) Location (${next.protocol}). Auth headers are never forwarded.`
-          );
-        }
-        return { kind: "redirect", next };
+        const filenameHint = filenameFromContentDisposition(res.headers.get("content-disposition")) ?? filenameFromPathname(current.pathname);
+        const bytes = await readResponseBytesCapped(res, options.maxBytes);
+        return { kind: "body", bytes, filenameHint };
       }
-      if (!res.ok) {
-        await cancelBody(res);
-        throw new Error(`Receipt URL returned HTTP ${res.status} (${safeUrlForError(current)}).`);
-      }
-      const filenameHint = filenameFromContentDisposition(res.headers.get("content-disposition")) ?? filenameFromPathname(current.pathname);
-      const bytes = await readResponseBytesCapped(res, options.maxBytes);
-      return { kind: "body", bytes, filenameHint };
-    });
+    );
     if (response.kind === "redirect") {
       current = response.next;
       continue;
@@ -23057,7 +23108,76 @@ function filenameFromPathname(pathname) {
     return base;
   }
 }
-async function fetchUrlHop(fetchImpl, url, timeoutMs, external, onResponse) {
+function pinnedDnsLookup(addresses) {
+  const entries = addresses.map((address) => ({
+    address,
+    family: isIP(address) === 6 ? 6 : 4
+  }));
+  return (hostname2, options, callback) => {
+    const cb = typeof options === "function" ? options : callback;
+    const opts = typeof options === "function" || options === void 0 ? {} : options;
+    if (typeof cb !== "function") {
+      return;
+    }
+    if (opts.all === true) {
+      cb(null, entries);
+      return;
+    }
+    const first = entries[0];
+    cb(null, first.address, first.family);
+  };
+}
+function incomingToFetchHeaders(raw) {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === void 0) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(key, item);
+      }
+    } else {
+      headers.append(key, value);
+    }
+  }
+  return headers;
+}
+function pinnedHttpFetch(url, addresses, init) {
+  const transport = url.protocol === "https:" ? https : http;
+  const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
+  const headers = { Accept: "*/*" };
+  if (init.headers !== void 0) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
+  const options = {
+    method: init.method ?? "GET",
+    agent: false,
+    lookup: pinnedDnsLookup(addresses),
+    signal: init.signal ?? void 0,
+    headers
+  };
+  if (isIP(hostname2) === 0) {
+    options.servername = hostname2;
+  }
+  return new Promise((resolve, reject) => {
+    const req = transport.request(url, options, (res) => {
+      const body = Readable.toWeb(res);
+      resolve(
+        new Response(body, {
+          status: res.statusCode ?? 0,
+          statusText: res.statusMessage ?? "",
+          headers: incomingToFetchHeaders(res.headers)
+        })
+      );
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, onResponse) {
   const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
   const controller = new AbortController();
   const onExternalAbort = () => {
@@ -23077,14 +23197,16 @@ async function fetchUrlHop(fetchImpl, url, timeoutMs, external, onResponse) {
     }, timeoutMs);
   }
   try {
-    const response = await fetchImpl(url, {
+    const addresses = await assertPublicReceiptUrl(url, lookupIps, controller.signal);
+    const requestInit = {
       method: "GET",
       redirect: "manual",
       headers: {
         Accept: "*/*"
       },
       signal: controller.signal
-    });
+    };
+    const response = fetchImpl === void 0 ? await pinnedHttpFetch(url, addresses, requestInit) : await fetchImpl(url, requestInit);
     return await onResponse(response);
   } catch (error2) {
     if (isAbortError(error2)) {
@@ -23148,7 +23270,7 @@ async function uploadExpenseReceipt(client, input, io = {}) {
     filenameHint = basename(input.file_path);
   } else if (input.url !== void 0) {
     const downloaded = await downloadReceiptFromUrl(input.url, {
-      fetchImpl: io.fetchUrl ?? fetch,
+      fetchImpl: io.fetchUrl,
       timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       signal: io.signal,
       maxBytes,
@@ -23514,7 +23636,7 @@ function registerHarvestRestTools(server, client) {
     "upload_expense_receipt",
     {
       title: "Upload expense receipt",
-      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
       inputSchema: uploadExpenseReceiptFieldsSchema
     },
     async (args, extra) => runTool(

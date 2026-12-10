@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -335,6 +338,91 @@ describe("upload_expense_receipt", () => {
         ),
       /not allowed/,
     );
+    assert.equal(fetched, false);
+    assert.equal(requests.length, 0);
+  });
+
+  it("does not connect to a private IP when DNS rebinds after a public validation lookup", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let hits = 0;
+    const server = http.createServer((_req, res) => {
+      hits += 1;
+      res.writeHead(200, { "Content-Type": "image/jpeg" });
+      res.end(Buffer.from(JPEG));
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    const originalLookup = dns.lookup;
+    let lookups = 0;
+    dns.lookup = ((hostname, options, callback) => {
+      const cb = typeof options === "function" ? options : callback;
+      const opts =
+        typeof options === "object" && options !== null ? (options as { all?: boolean }) : {};
+      lookups += 1;
+      const address = lookups === 1 ? "203.0.113.10" : "127.0.0.1";
+      if (typeof cb !== "function") {
+        return;
+      }
+      if (opts.all === true) {
+        (cb as (error: NodeJS.ErrnoException | null, addresses: dns.LookupAddress[]) => void)(null, [
+          { address, family: 4 },
+        ]);
+        return;
+      }
+      (cb as (error: NodeJS.ErrnoException | null, address: string, family: number) => void)(null, address, 4);
+    }) as typeof dns.lookup;
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: `http://rebinder.example:${port}/receipt.jpg`,
+            }),
+            { timeoutMs: 250 },
+          ),
+        /timed out|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ETIMEDOUT/,
+      );
+      assert.equal(hits, 0);
+      assert.equal(requests.length, 0);
+    } finally {
+      dns.lookup = originalLookup;
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("times out a hung DNS lookup using the same deadline as fetch", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let fetched = false;
+    const started = Date.now();
+    await assert.rejects(
+      () =>
+        uploadExpenseReceipt(
+          client,
+          uploadExpenseReceiptInputSchema.parse({ expense_id: 1, url: "https://slow-dns.example/receipt.jpg" }),
+          {
+            timeoutMs: 80,
+            fetchUrl: async () => {
+              fetched = true;
+              return new Response(JPEG);
+            },
+            lookupIps: async () => new Promise(() => undefined),
+          },
+        ),
+      /timed out/,
+    );
+    assert.ok(Date.now() - started < 1000, `hung lookup waited ${Date.now() - started}ms`);
     assert.equal(fetched, false);
     assert.equal(requests.length, 0);
   });

@@ -39,7 +39,7 @@ Related: `list_projects` (resolve project before creating an expense)
 
 Official `create_expense` / `update_expense` do **not** upload receipts. Use harvest-rest `upload_expense_receipt`:
 
-- Exactly one source: `file_path` (a local file the harvest-rest process can read) **or** `url` (http/https). Redirects are followed so OneDrive/SharePoint direct-download links and pre-signed URLs work. Harvest auth headers are **not** forwarded to the URL. Loopback, private, link-local, unique-local, and metadata destinations are rejected on the initial URL and every redirect.
+- Exactly one source: `file_path` (a local file the harvest-rest process can read) **or** `url` (http/https). Redirects are followed so OneDrive/SharePoint direct-download links and pre-signed URLs work. Harvest auth headers are **not** forwarded to the URL. Loopback, private, link-local, unique-local, and metadata destinations are rejected on the initial URL and every redirect. Each hop connects only to the address validated for that host (Host / TLS SNI stay on the original hostname).
 - Optional `filename` and `content_type`. Type is sniffed from magic bytes (`image/jpeg`, `image/png`, `image/gif`, `image/heic`, `application/pdf`). Do not trust the extension.
 - Size cap 8 MB. Harvest API v2 does not document a receipt size limit.
 - Returns receipt metadata: `url`, `file_name`, `file_size`, `content_type`. Do not invent a receipt URL if the tool fails.
