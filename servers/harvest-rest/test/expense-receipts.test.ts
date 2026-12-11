@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import dns from "node:dns";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -647,13 +647,18 @@ describe("upload_expense_receipt", () => {
     const payload = Buffer.alloc(MAX_RECEIPT_BYTES + 64);
     payload.set(PNG, 0);
     const compressed = gzipSync(payload);
-    let socketClosed = false;
+    const connections: Socket[] = [];
+    let resolveSocketClosed: (() => void) | undefined;
+    const socketClosed = new Promise<void>((resolve) => {
+      resolveSocketClosed = resolve;
+    });
     const server = http.createServer((_req, res) => {
-      res.on("close", () => {
-        socketClosed = true;
-      });
       res.writeHead(200, { "Content-Encoding": "gzip" });
-      res.end(compressed);
+      res.write(compressed);
+    });
+    server.on("connection", (socket) => {
+      connections.push(socket);
+      socket.on("close", () => resolveSocketClosed?.());
     });
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", () => resolve());
@@ -675,10 +680,17 @@ describe("upload_expense_receipt", () => {
           ),
         /8 MB/,
       );
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(socketClosed, true);
+      await Promise.race([
+        socketClosed,
+        new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error("socket did not close after cap cancel")), 2000);
+        }),
+      ]);
       assert.equal(requests.length, 0);
     } finally {
+      for (const socket of connections) {
+        socket.destroy();
+      }
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) {
