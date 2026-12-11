@@ -22657,6 +22657,7 @@ import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
 import { Readable } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 var MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
 var MAX_RECEIPT_REDIRECTS = 10;
 var RECEIPT_CONTENT_TYPES = [
@@ -23143,17 +23144,39 @@ function incomingToFetchHeaders(raw) {
   }
   return headers;
 }
+function httpStatusMustHaveNullBody(status) {
+  return status === 101 || status === 103 || status === 204 || status === 205 || status === 304;
+}
+function decodeHttpBody(res, headers) {
+  const encoding = String(res.headers["content-encoding"] ?? "").split(",")[0]?.trim().toLowerCase();
+  if (encoding === void 0 || encoding.length === 0 || encoding === "identity") {
+    return res;
+  }
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return res.pipe(createGunzip());
+  }
+  if (encoding === "deflate") {
+    return res.pipe(createInflate());
+  }
+  if (encoding === "br") {
+    return res.pipe(createBrotliDecompress());
+  }
+  throw new Error(`Receipt URL used an unsupported Content-Encoding (${encoding}).`);
+}
 function pinnedHttpFetch(url, addresses, init) {
   const transport = url.protocol === "https:" ? https : http;
   const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
-  const headers = { Accept: "*/*" };
+  const method = init.method ?? "GET";
+  const headers = { Accept: "*/*", "Accept-Encoding": "identity" };
   if (init.headers !== void 0) {
     new Headers(init.headers).forEach((value, key) => {
       headers[key] = value;
     });
   }
   const options = {
-    method: init.method ?? "GET",
+    method,
     agent: false,
     lookup: pinnedDnsLookup(addresses),
     signal: init.signal ?? void 0,
@@ -23163,17 +23186,65 @@ function pinnedHttpFetch(url, addresses, init) {
     options.servername = hostname2;
   }
   return new Promise((resolve, reject) => {
-    const req = transport.request(url, options, (res) => {
-      const body = Readable.toWeb(res);
-      resolve(
-        new Response(body, {
-          status: res.statusCode ?? 0,
-          statusText: res.statusMessage ?? "",
-          headers: incomingToFetchHeaders(res.headers)
-        })
-      );
+    let settled = false;
+    let req;
+    const settleReject = (error2) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(error2 instanceof Error ? error2 : new Error(String(error2)));
+      req?.destroy();
+    };
+    const settleResolve = (response) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(response);
+    };
+    req = transport.request(url, options, (res) => {
+      try {
+        const status = res.statusCode ?? 0;
+        const responseHeaders = incomingToFetchHeaders(res.headers);
+        if (method === "HEAD" || httpStatusMustHaveNullBody(status)) {
+          res.resume();
+          settleResolve(
+            new Response(null, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders
+            })
+          );
+          return;
+        }
+        const decoded = decodeHttpBody(res, responseHeaders);
+        const body = Readable.toWeb(decoded);
+        settleResolve(
+          new Response(body, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: responseHeaders
+          })
+        );
+      } catch (error2) {
+        res.destroy();
+        settleReject(error2);
+      }
     });
-    req.on("error", reject);
+    req.on("error", settleReject);
+    req.on("close", () => {
+      settleReject(new Error(`Receipt URL closed before a response (${safeUrlForError(url)}).`));
+    });
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+    });
+    req.on("information", (info) => {
+      if (info.statusCode === 101) {
+        settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+      }
+    });
     req.end();
   });
 }
@@ -23202,7 +23273,8 @@ async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, onRes
       method: "GET",
       redirect: "manual",
       headers: {
-        Accept: "*/*"
+        Accept: "*/*",
+        "Accept-Encoding": "identity"
       },
       signal: controller.signal
     };

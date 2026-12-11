@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
 
 import {
   deleteExpenseReceipt,
@@ -13,6 +14,7 @@ import {
   filenameFromContentDisposition,
   MAX_RECEIPT_BYTES,
   pickReceiptMetadata,
+  pinnedHttpFetch,
   sanitizeReceiptFilename,
   sniffReceiptContentType,
   uploadExpenseReceipt,
@@ -425,6 +427,127 @@ describe("upload_expense_receipt", () => {
     assert.ok(Date.now() - started < 1000, `hung lookup waited ${Date.now() - started}ms`);
     assert.equal(fetched, false);
     assert.equal(requests.length, 0);
+  });
+
+  it("rejects a 204 receipt URL without crashing the process", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(204);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: `http://cdn.example:${port}/empty`,
+            }),
+            {
+              lookupIps: publicLookup,
+              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+            },
+          ),
+        /JPEG, PNG, GIF, HEIC, or PDF|HTTP 204/,
+      );
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("rejects when the socket closes before any HTTP response", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const server = http.createServer();
+    server.on("connection", (socket) => {
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: `http://cdn.example:${port}/drop`,
+            }),
+            {
+              lookupIps: publicLookup,
+              timeoutMs: 500,
+              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+            },
+          ),
+        /closed before a response|ECONNRESET|socket hang up/,
+      );
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("decodes a gzip-encoded PNG before sniffing and the 8 MB cap", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const compressed = gzipSync(PNG);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Encoding": "gzip" });
+      res.end(compressed);
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    try {
+      const result = await uploadExpenseReceipt(
+        client,
+        uploadExpenseReceiptInputSchema.parse({
+          expense_id: 15296442,
+          url: `http://cdn.example:${port}/receipt.png`,
+        }),
+        {
+          lookupIps: publicLookup,
+          fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+        },
+      );
+      assert.equal(result.expense_id, 15296442);
+      const receipt = requests[0]?.formData?.get("receipt");
+      assert.ok(receipt instanceof Blob);
+      assert.equal(receipt.type, "image/png");
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
   });
 
   it("reads a real local JPEG from disk (no Harvest HTTP)", async () => {
