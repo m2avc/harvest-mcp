@@ -4,7 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
-import { Readable } from "node:stream";
+import { pipeline, Readable, type Transform } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 import { z } from "zod";
@@ -636,6 +636,19 @@ function httpStatusMustHaveNullBody(status: number): boolean {
   return status === 101 || status === 103 || status === 204 || status === 205 || status === 304;
 }
 
+function compressedDecoderFor(encoding: string): Transform {
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return createGunzip();
+  }
+  if (encoding === "deflate") {
+    return createInflate();
+  }
+  if (encoding === "br") {
+    return createBrotliDecompress();
+  }
+  throw new Error(`Receipt URL used an unsupported Content-Encoding (${encoding}).`);
+}
+
 function decodeHttpBody(res: http.IncomingMessage, headers: Headers): Readable {
   const encoding = String(res.headers["content-encoding"] ?? "")
     .split(",")[0]
@@ -646,16 +659,23 @@ function decodeHttpBody(res: http.IncomingMessage, headers: Headers): Readable {
   }
   headers.delete("content-encoding");
   headers.delete("content-length");
-  if (encoding === "gzip" || encoding === "x-gzip") {
-    return res.pipe(createGunzip());
-  }
-  if (encoding === "deflate") {
-    return res.pipe(createInflate());
-  }
-  if (encoding === "br") {
-    return res.pipe(createBrotliDecompress());
-  }
-  throw new Error(`Receipt URL used an unsupported Content-Encoding (${encoding}).`);
+  const decoder = compressedDecoderFor(encoding);
+  const destroySource = (): void => {
+    if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+  decoder.on("close", destroySource);
+  decoder.on("error", destroySource);
+  pipeline(res, decoder, (error) => {
+    if (error !== null && error !== undefined) {
+      if (!decoder.destroyed) {
+        decoder.destroy(error);
+      }
+      destroySource();
+    }
+  });
+  return decoder;
 }
 
 /**

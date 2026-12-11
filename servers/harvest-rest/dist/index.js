@@ -22656,7 +22656,7 @@ import http from "node:http";
 import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
-import { Readable } from "node:stream";
+import { pipeline, Readable } from "node:stream";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 var MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
 var MAX_RECEIPT_REDIRECTS = 10;
@@ -23147,6 +23147,18 @@ function incomingToFetchHeaders(raw) {
 function httpStatusMustHaveNullBody(status) {
   return status === 101 || status === 103 || status === 204 || status === 205 || status === 304;
 }
+function compressedDecoderFor(encoding) {
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return createGunzip();
+  }
+  if (encoding === "deflate") {
+    return createInflate();
+  }
+  if (encoding === "br") {
+    return createBrotliDecompress();
+  }
+  throw new Error(`Receipt URL used an unsupported Content-Encoding (${encoding}).`);
+}
 function decodeHttpBody(res, headers) {
   const encoding = String(res.headers["content-encoding"] ?? "").split(",")[0]?.trim().toLowerCase();
   if (encoding === void 0 || encoding.length === 0 || encoding === "identity") {
@@ -23154,16 +23166,23 @@ function decodeHttpBody(res, headers) {
   }
   headers.delete("content-encoding");
   headers.delete("content-length");
-  if (encoding === "gzip" || encoding === "x-gzip") {
-    return res.pipe(createGunzip());
-  }
-  if (encoding === "deflate") {
-    return res.pipe(createInflate());
-  }
-  if (encoding === "br") {
-    return res.pipe(createBrotliDecompress());
-  }
-  throw new Error(`Receipt URL used an unsupported Content-Encoding (${encoding}).`);
+  const decoder = compressedDecoderFor(encoding);
+  const destroySource = () => {
+    if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+  decoder.on("close", destroySource);
+  decoder.on("error", destroySource);
+  pipeline(res, decoder, (error2) => {
+    if (error2 !== null && error2 !== void 0) {
+      if (!decoder.destroyed) {
+        decoder.destroy(error2);
+      }
+      destroySource();
+    }
+  });
+  return decoder;
 }
 function pinnedHttpFetch(url, addresses, init) {
   const transport = url.protocol === "https:" ? https : http;

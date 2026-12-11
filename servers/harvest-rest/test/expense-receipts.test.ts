@@ -550,6 +550,147 @@ describe("upload_expense_receipt", () => {
     }
   });
 
+  it("rejects a truncated gzip body without hanging", { timeout: 2000 }, async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const compressed = gzipSync(Buffer.concat([PNG, Buffer.alloc(16 * 1024)]));
+    const truncated = compressed.subarray(0, Math.max(8, Math.floor(compressed.length / 2)));
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Encoding": "gzip" });
+      res.end(truncated);
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    const started = Date.now();
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: `http://cdn.example:${port}/trunc.png`,
+            }),
+            {
+              lookupIps: publicLookup,
+              timeoutMs: 1500,
+              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+            },
+          ),
+        (error) => error instanceof Error,
+      );
+      assert.ok(Date.now() - started < 1500, `truncated gzip waited ${Date.now() - started}ms`);
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("rejects when the socket is destroyed mid gzip body", { timeout: 2000 }, async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const compressed = gzipSync(Buffer.concat([PNG, Buffer.alloc(32 * 1024)]));
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Encoding": "gzip" });
+      res.write(compressed.subarray(0, 24));
+      setImmediate(() => {
+        res.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    const started = Date.now();
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: `http://cdn.example:${port}/cut.png`,
+            }),
+            {
+              lookupIps: publicLookup,
+              timeoutMs: 1500,
+              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+            },
+          ),
+        /unexpected end|Z_BUF_ERROR|ECONNRESET|aborted|premature|socket hang up|closed/i,
+      );
+      assert.ok(Date.now() - started < 1500, `mid-body destroy waited ${Date.now() - started}ms`);
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("destroys the HTTP response when a gzip body exceeds the 8 MB decoded cap", { timeout: 5000 }, async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const payload = Buffer.alloc(MAX_RECEIPT_BYTES + 64);
+    payload.set(PNG, 0);
+    const compressed = gzipSync(payload);
+    let socketClosed = false;
+    const server = http.createServer((_req, res) => {
+      res.on("close", () => {
+        socketClosed = true;
+      });
+      res.writeHead(200, { "Content-Encoding": "gzip" });
+      res.end(compressed);
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: `http://cdn.example:${port}/huge.png`,
+            }),
+            {
+              lookupIps: publicLookup,
+              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+            },
+          ),
+        /8 MB/,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(socketClosed, true);
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
   it("reads a real local JPEG from disk (no Harvest HTTP)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "harvest-receipt-"));
     const path = join(dir, "scan.jpg");
