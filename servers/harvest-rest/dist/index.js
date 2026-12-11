@@ -22850,18 +22850,21 @@ function assertAllowedReceiptPort(url) {
   const port = receiptDestinationPort(url);
   if (isForbiddenReceiptPort(port)) {
     throw new Error(
-      `Receipt URL port is not allowed (${port}). Destination ports follow Node fetch restrictions; http(s) 80/443 remain available.`
+      `Receipt URL port is not allowed (${port}). Destination ports follow the undici 6.29.2 forbidden-port snapshot; http(s) 80/443 remain available.`
     );
   }
 }
 function envProxyRaw(env, name) {
-  const lower = env[name];
-  const upper = env[name.toUpperCase()];
-  const pick2 = lower !== void 0 && lower.length > 0 ? lower : upper;
+  const upper = name.toUpperCase();
+  const pick2 = Object.hasOwn(env, name) ? env[name] : env[upper];
   if (pick2 === void 0 || pick2.trim().length === 0) {
     return void 0;
   }
   return pick2.trim();
+}
+function noProxyHostKey(hostname2) {
+  const stripped = hostname2.replace(/^\[|\]$/g, "").toLowerCase();
+  return isIP(stripped) === 6 ? `[${stripped}]` : stripped;
 }
 function shouldBypassReceiptProxy(url, noProxy) {
   const trimmed = noProxy.trim();
@@ -22871,14 +22874,14 @@ function shouldBypassReceiptProxy(url, noProxy) {
   if (trimmed === "*") {
     return true;
   }
-  const hostname2 = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const hostname2 = noProxyHostKey(url.hostname);
   const port = receiptDestinationPort(url);
   for (const part of trimmed.split(/[,\s]+/)) {
     if (part.length === 0) {
       continue;
     }
     const matched = /^(.+):(\d+)$/.exec(part);
-    const entryHost = (matched ? matched[1] : part).toLowerCase();
+    const entryHost = noProxyHostKey(matched ? matched[1] : part);
     const entryPort = matched ? Number.parseInt(matched[2], 10) : 0;
     if (entryPort !== 0 && entryPort !== port) {
       continue;
@@ -23518,41 +23521,35 @@ function pinnedHttpFetch(url, addresses, init, proxyEnv = process.env) {
       req.end();
       return;
     }
-    const proxyAuth = proxyAuthorizationHeader(proxy);
     const originIsHttps = url.protocol === "https:";
-    if (!originIsHttps) {
-      const proxyIsHttps = proxy.protocol === "https:";
-      const proxyPort = proxy.port.length > 0 ? Number(proxy.port) : proxyIsHttps ? 443 : 80;
-      const proxyHeaders = {
-        ...headers,
-        Host: hostHeaderFor(hostname2, destPort, false)
-      };
-      if (proxyAuth !== void 0) {
-        proxyHeaders["Proxy-Authorization"] = proxyAuth;
-      }
-      const proxyHostname = proxy.hostname.replace(/^\[|\]$/g, "");
-      const options = {
-        method,
-        protocol: proxy.protocol,
-        hostname: proxyHostname,
-        port: proxyPort,
-        path: `http://${bracketAddress(pinnedIp)}:${destPort}${url.pathname}${url.search}`,
-        headers: proxyHeaders,
-        agent: false,
-        signal
-      };
-      if (proxyIsHttps && isIP(proxyHostname) === 0) {
-        options.servername = proxyHostname;
-      }
-      const transport = proxyIsHttps ? https : http;
-      req = transport.request(options, onRes);
+    const originHeaders = {
+      ...headers,
+      Host: hostHeaderFor(hostname2, destPort, originIsHttps)
+    };
+    const startOriginRequest = (socket) => {
+      req = http.request(
+        {
+          protocol: "http:",
+          hostname: hostname2,
+          port: destPort,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: originHeaders,
+          signal,
+          createConnection: () => socket
+        },
+        onRes
+      );
       attachPinnedRequestGuards(req, url, settleReject);
       req.end();
-      return;
-    }
+    };
     const connectTarget = `${bracketAddress(pinnedIp)}:${destPort}`;
     void proxyConnect(proxy, connectTarget, signal).then((plain) => {
       tunnel = plain;
+      if (!originIsHttps) {
+        startOriginRequest(plain);
+        return;
+      }
       const tlsSock = tls.connect(
         {
           socket: plain,
@@ -23561,26 +23558,16 @@ function pinnedHttpFetch(url, addresses, init, proxyEnv = process.env) {
           ALPNProtocols: ["http/1.1"]
         },
         () => {
-          req = http.request(
-            {
-              protocol: "http:",
-              hostname: hostname2,
-              port: destPort,
-              path: `${url.pathname}${url.search}`,
-              method,
-              headers,
-              agent: false,
-              signal,
-              createConnection: () => tlsSock
-            },
-            onRes
-          );
-          attachPinnedRequestGuards(req, url, settleReject);
-          req.end();
+          startOriginRequest(tlsSock);
         }
       );
       tunnel = tlsSock;
       tlsSock.on("error", settleReject);
+      if (signal?.aborted) {
+        settleReject(abortError());
+      } else {
+        signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
+      }
     }).catch(settleReject);
   });
 }
@@ -24051,7 +24038,7 @@ function registerHarvestRestTools(server, client) {
     "upload_expense_receipt",
     {
       title: "Upload expense receipt",
-      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host; Node fetch-restricted ports are blocked; HTTP_PROXY/HTTPS_PROXY/NO_PROXY are honored while still pinning the validated destination IP). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host; undici 6.29.2 forbidden ports are blocked; HTTP_PROXY/HTTPS_PROXY/NO_PROXY are honored while still pinning the validated destination IP). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
       inputSchema: uploadExpenseReceiptFieldsSchema
     },
     async (args, extra) => runTool(

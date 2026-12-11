@@ -470,6 +470,7 @@ describe("upload_expense_receipt", () => {
 
   it("reports a timeout when the body stalls after headers, not aborted", async () => {
     const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let sawBodyChunk = false;
     const server = http.createServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "image/jpeg" });
       res.write(Buffer.from(JPEG.slice(0, 8)));
@@ -478,6 +479,25 @@ describe("upload_expense_receipt", () => {
       server.listen(0, "127.0.0.1", () => resolve());
     });
     const { port } = server.address() as AddressInfo;
+    const fetchUrl: typeof fetch = async (input, init) => {
+      const response = await pinnedLoopbackFetch(input, init);
+      if (response.body === null) {
+        return response;
+      }
+      const reader = response.body.getReader();
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          sawBodyChunk = true;
+          controller.enqueue(value);
+        },
+      });
+      return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
+    };
     try {
       await assert.rejects(
         () =>
@@ -491,7 +511,7 @@ describe("upload_expense_receipt", () => {
               lookupIps: publicLookup,
               timeoutMs: 80,
               proxyEnv: noProxyEnv,
-              fetchUrl: pinnedLoopbackFetch,
+              fetchUrl,
             },
           ),
         (error: unknown) => {
@@ -501,6 +521,7 @@ describe("upload_expense_receipt", () => {
           return true;
         },
       );
+      assert.equal(sawBodyChunk, true);
       assert.equal(requests.length, 0);
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -573,11 +594,37 @@ describe("upload_expense_receipt", () => {
 
   it("downloads through HTTP_PROXY using the pinned destination IP", async () => {
     const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
-    const proxyHops: Array<{ url: string | undefined; host: string | undefined }> = [];
-    const proxy = http.createServer((req, res) => {
-      proxyHops.push({ url: req.url, host: req.headers.host });
-      res.writeHead(200, { "Content-Type": "image/jpeg" });
-      res.end(Buffer.from(JPEG));
+    const connects: string[] = [];
+    const tunneledGets: Array<{ url: string | undefined; host: string | undefined }> = [];
+    let nonConnectHits = 0;
+    const proxy = http.createServer((_req, res) => {
+      nonConnectHits += 1;
+      res.writeHead(500);
+      res.end();
+    });
+    proxy.on("connect", (req, clientSocket) => {
+      connects.push(req.url ?? "");
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      let buf = Buffer.alloc(0);
+      clientSocket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const headerEnd = buf.indexOf("\r\n\r\n");
+        if (headerEnd === -1) {
+          return;
+        }
+        const head = buf.subarray(0, headerEnd).toString("utf8");
+        const lines = head.split("\r\n");
+        const requestLine = lines[0] ?? "";
+        const path = requestLine.split(" ")[1];
+        const host = lines.find((line) => line.toLowerCase().startsWith("host:"))?.slice(5).trim();
+        tunneledGets.push({ url: path, host });
+        const body = Buffer.from(JPEG);
+        clientSocket.write(
+          `HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${body.byteLength}\r\n\r\n`,
+        );
+        clientSocket.write(body);
+        clientSocket.end();
+      });
     });
     await new Promise<void>((resolve) => {
       proxy.listen(0, "127.0.0.1", () => resolve());
@@ -596,9 +643,11 @@ describe("upload_expense_receipt", () => {
         },
       );
       assert.equal(result.expense_id, 15296442);
-      assert.equal(proxyHops.length, 1);
-      assert.equal(proxyHops[0]?.url, "http://203.0.113.10:80/receipt.jpg");
-      assert.equal(proxyHops[0]?.host, "cdn.example");
+      assert.deepEqual(connects, ["203.0.113.10:80"]);
+      assert.equal(tunneledGets.length, 1);
+      assert.equal(tunneledGets[0]?.url, "/receipt.jpg");
+      assert.equal(tunneledGets[0]?.host, "cdn.example");
+      assert.equal(nonConnectHits, 0);
       assert.equal(requests.length, 1);
     } finally {
       await new Promise<void>((resolve, reject) => {
@@ -1135,6 +1184,27 @@ describe("receipt URL proxy and port policy", () => {
         REQUEST_METHOD: "GET",
       }),
       undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://cdn.example/a"), {
+        http_proxy: "",
+        HTTP_PROXY: "http://127.0.0.1:8080",
+      }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://[2001:db8::1]:8080/a"), {
+        HTTP_PROXY: "http://127.0.0.1:8080",
+        NO_PROXY: "[2001:db8::1]:8080",
+      }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://[2001:db8::1]/a"), {
+        HTTP_PROXY: "http://127.0.0.1:8080",
+        NO_PROXY: "[2001:db8::1]:8080",
+      })?.href,
+      "http://127.0.0.1:8080/",
     );
   });
 });

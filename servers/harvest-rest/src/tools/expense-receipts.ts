@@ -170,8 +170,8 @@ export function isBlockedReceiptHostname(hostname: string): boolean {
 }
 
 /**
- * Node fetch / undici 6.29.2 (Node 22) forbidden ports. Same policy as native `fetch`.
- * 80 and 443 are not in this list.
+ * Forbidden ports from undici 6.29.2 (Node 22.24 snapshot). Not every Node 22
+ * patch matches this list (e.g. 4190). 80 and 443 are not in this list.
  */
 const FETCH_FORBIDDEN_RECEIPT_PORTS = new Set([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103,
@@ -195,19 +195,23 @@ export function assertAllowedReceiptPort(url: URL): void {
   const port = receiptDestinationPort(url);
   if (isForbiddenReceiptPort(port)) {
     throw new Error(
-      `Receipt URL port is not allowed (${port}). Destination ports follow Node fetch restrictions; http(s) 80/443 remain available.`,
+      `Receipt URL port is not allowed (${port}). Destination ports follow the undici 6.29.2 forbidden-port snapshot; http(s) 80/443 remain available.`,
     );
   }
 }
 
 function envProxyRaw(env: NodeJS.ProcessEnv, name: "http_proxy" | "https_proxy" | "no_proxy"): string | undefined {
-  const lower = env[name];
-  const upper = env[name.toUpperCase()];
-  const pick = lower !== undefined && lower.length > 0 ? lower : upper;
+  const upper = name.toUpperCase();
+  const pick = Object.hasOwn(env, name) ? env[name] : env[upper];
   if (pick === undefined || pick.trim().length === 0) {
     return undefined;
   }
   return pick.trim();
+}
+
+function noProxyHostKey(hostname: string): string {
+  const stripped = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return isIP(stripped) === 6 ? `[${stripped}]` : stripped;
 }
 
 export function shouldBypassReceiptProxy(url: URL, noProxy: string): boolean {
@@ -218,14 +222,14 @@ export function shouldBypassReceiptProxy(url: URL, noProxy: string): boolean {
   if (trimmed === "*") {
     return true;
   }
-  const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const hostname = noProxyHostKey(url.hostname);
   const port = receiptDestinationPort(url);
   for (const part of trimmed.split(/[,\s]+/)) {
     if (part.length === 0) {
       continue;
     }
     const matched = /^(.+):(\d+)$/.exec(part);
-    const entryHost = (matched ? matched[1]! : part).toLowerCase();
+    const entryHost = noProxyHostKey(matched ? matched[1]! : part);
     const entryPort = matched ? Number.parseInt(matched[2]!, 10) : 0;
     if (entryPort !== 0 && entryPort !== port) {
       continue;
@@ -242,8 +246,8 @@ export function shouldBypassReceiptProxy(url: URL, noProxy: string): boolean {
 }
 
 /**
- * Resolve HTTP(S)_PROXY / NO_PROXY the way Node fetch does (lowercase env first).
- * `REQUEST_METHOD` ignores HTTP_PROXY (httpoxy). SOCKS is rejected.
+ * Resolve HTTP(S)_PROXY / NO_PROXY (lowercase key wins, including an explicit
+ * empty value). `REQUEST_METHOD` ignores HTTP_PROXY (httpoxy). SOCKS is rejected.
  */
 export function selectReceiptProxy(url: URL, env: NodeJS.ProcessEnv = process.env): URL | undefined {
   const noProxy = envProxyRaw(env, "no_proxy") ?? "";
@@ -916,10 +920,10 @@ function handlePinnedIncoming(
  * Host and TLS SNI stay on the original hostname so certificates still verify.
  *
  * When HTTP_PROXY / HTTPS_PROXY applies (and NO_PROXY does not), the TCP
- * connection is to the proxy. DNS pinning is preserved by asking the proxy to
- * connect to the first validated destination address (absolute-form HTTP or
- * CONNECT to that IP). Native fetch is never used as an unpinned fallback.
- * The proxy host itself is operator-configured and is not SSRF-checked.
+ * connection is to the proxy. DNS pinning is preserved by CONNECT to the first
+ * validated destination IP, then an origin-form request with the original Host
+ * (HTTPS wraps that tunnel in TLS). Native fetch is never used as an unpinned
+ * fallback. The proxy host itself is operator-configured and is not SSRF-checked.
  */
 export function pinnedHttpFetch(
   url: URL,
@@ -985,44 +989,37 @@ export function pinnedHttpFetch(
       return;
     }
 
-    const proxyAuth = proxyAuthorizationHeader(proxy);
     const originIsHttps = url.protocol === "https:";
-
-    if (!originIsHttps) {
-      const proxyIsHttps = proxy.protocol === "https:";
-      const proxyPort = proxy.port.length > 0 ? Number(proxy.port) : proxyIsHttps ? 443 : 80;
-      const proxyHeaders: http.OutgoingHttpHeaders = {
-        ...headers,
-        Host: hostHeaderFor(hostname, destPort, false),
-      };
-      if (proxyAuth !== undefined) {
-        proxyHeaders["Proxy-Authorization"] = proxyAuth;
-      }
-      const proxyHostname = proxy.hostname.replace(/^\[|\]$/g, "");
-      const options: https.RequestOptions = {
-        method,
-        protocol: proxy.protocol,
-        hostname: proxyHostname,
-        port: proxyPort,
-        path: `http://${bracketAddress(pinnedIp)}:${destPort}${url.pathname}${url.search}`,
-        headers: proxyHeaders,
-        agent: false,
-        signal,
-      };
-      if (proxyIsHttps && isIP(proxyHostname) === 0) {
-        options.servername = proxyHostname;
-      }
-      const transport = proxyIsHttps ? https : http;
-      req = transport.request(options, onRes);
+    const originHeaders: http.OutgoingHttpHeaders = {
+      ...headers,
+      Host: hostHeaderFor(hostname, destPort, originIsHttps),
+    };
+    const startOriginRequest = (socket: net.Socket): void => {
+      req = http.request(
+        {
+          protocol: "http:",
+          hostname,
+          port: destPort,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: originHeaders,
+          signal,
+          createConnection: () => socket,
+        },
+        onRes,
+      );
       attachPinnedRequestGuards(req, url, settleReject);
       req.end();
-      return;
-    }
+    };
 
     const connectTarget = `${bracketAddress(pinnedIp)}:${destPort}`;
     void proxyConnect(proxy, connectTarget, signal)
       .then((plain) => {
         tunnel = plain;
+        if (!originIsHttps) {
+          startOriginRequest(plain);
+          return;
+        }
         const tlsSock = tls.connect(
           {
             socket: plain,
@@ -1031,26 +1028,16 @@ export function pinnedHttpFetch(
             ALPNProtocols: ["http/1.1"],
           },
           () => {
-            req = http.request(
-              {
-                protocol: "http:",
-                hostname,
-                port: destPort,
-                path: `${url.pathname}${url.search}`,
-                method,
-                headers,
-                agent: false,
-                signal,
-                createConnection: () => tlsSock,
-              },
-              onRes,
-            );
-            attachPinnedRequestGuards(req, url, settleReject);
-            req.end();
+            startOriginRequest(tlsSock);
           },
         );
         tunnel = tlsSock;
         tlsSock.on("error", settleReject);
+        if (signal?.aborted) {
+          settleReject(abortError());
+        } else {
+          signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
+        }
       })
       .catch(settleReject);
   });

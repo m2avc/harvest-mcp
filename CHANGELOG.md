@@ -22,8 +22,8 @@ unchanged. Do **not** treat this version bump as a Marketplace publish.
   pinning is kept. SOCKS proxies are rejected. The proxy host is
   operator-configured and is not SSRF-checked.
 - A hop deadline that fires mid-body is reported as a timeout, not `aborted`.
-- Destination ports use the same Node `fetch` forbidden-port list as native
-  fetch; 80/443 remain available.
+- Destination ports use the undici 6.29.2 forbidden-port snapshot (not every
+  Node 22 patch matches native fetch); 80/443 remain available.
 - Unit tests intercept TCP/DNS and never dial public or TEST-NET addresses.
 
 ### Docs
