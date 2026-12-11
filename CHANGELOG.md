@@ -9,6 +9,28 @@ Version fields that must stay equal: root `package.json`, `plugin.json`, and
 
 Do not put tokens, Account IDs, person names, or exact live rates in this file.
 
+## [0.5.1] - 2026-12-11
+
+URL receipt-upload follow-ups from CodeRabbit on #20. Official remote MCP is
+unchanged. Do **not** treat this version bump as a Marketplace publish.
+
+### harvest-rest
+
+- `upload_expense_receipt` URL hops honor `HTTP_PROXY` / `HTTPS_PROXY` /
+  `NO_PROXY`. Destination DNS is still validated (private/loopback blocked)
+  and the proxy is asked to connect to the first validated address, so DNS
+  pinning is kept. SOCKS proxies are rejected. The proxy host is
+  operator-configured and is not SSRF-checked.
+- A hop deadline that fires mid-body is reported as a timeout, not `aborted`.
+- Destination ports use the same Node `fetch` forbidden-port list as native
+  fetch; 80/443 remain available.
+- Unit tests intercept TCP/DNS and never dial public or TEST-NET addresses.
+
+### Docs
+
+- Default User-Agent `m2avc-harvest-mcp/0.5.1 (mn@m2avc.com)` from root
+  `package.json`
+
 ## [0.5.0] - 2026-12-10
 
 Expense receipt attach/delete on `harvest-rest`. Official remote MCP is unchanged

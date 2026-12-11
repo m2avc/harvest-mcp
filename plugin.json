@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "harvest-mcp",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Harvest official remote MCP plus one REST stdio server for invoice and estimate writes, messages, payments, user/assignment billable rates, and expense receipt upload. Never commit tokens.",
   "author": {
     "name": "M2 AV Consulting, LLC",

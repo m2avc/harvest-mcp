@@ -21434,7 +21434,7 @@ var StdioServerTransport = class {
 // ../../package.json
 var package_default = {
   name: "m2avc-harvest-mcp",
-  version: "0.5.0",
+  version: "0.5.1",
   private: true,
   description: "Marketplace plugin semver \u2014 single source of truth for harvest-rest User-Agent (m2avc-harvest-mcp/<semver> (mn@m2avc.com)). Keep plugin.json and servers/harvest-rest/package.json versions equal. Never put tokens here."
 };
@@ -22657,6 +22657,7 @@ import https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
 import { pipeline, Readable } from "node:stream";
+import tls from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 var MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
 var MAX_RECEIPT_REDIRECTS = 10;
@@ -22751,6 +22752,238 @@ function isBlockedReceiptHostname(hostname2) {
     return true;
   }
   return false;
+}
+var FETCH_FORBIDDEN_RECEIPT_PORTS = /* @__PURE__ */ new Set([
+  1,
+  7,
+  9,
+  11,
+  13,
+  15,
+  17,
+  19,
+  20,
+  21,
+  22,
+  23,
+  25,
+  37,
+  42,
+  43,
+  53,
+  69,
+  77,
+  79,
+  87,
+  95,
+  101,
+  102,
+  103,
+  104,
+  109,
+  110,
+  111,
+  113,
+  115,
+  117,
+  119,
+  123,
+  135,
+  137,
+  139,
+  143,
+  161,
+  179,
+  389,
+  427,
+  465,
+  512,
+  513,
+  514,
+  515,
+  526,
+  530,
+  531,
+  532,
+  540,
+  548,
+  554,
+  556,
+  563,
+  587,
+  601,
+  636,
+  989,
+  990,
+  993,
+  995,
+  1719,
+  1720,
+  1723,
+  2049,
+  3659,
+  4045,
+  4190,
+  5060,
+  5061,
+  6e3,
+  6566,
+  6665,
+  6666,
+  6667,
+  6668,
+  6669,
+  6679,
+  6697,
+  10080
+]);
+function receiptDestinationPort(url) {
+  if (url.port.length > 0) {
+    return Number(url.port);
+  }
+  return url.protocol === "https:" ? 443 : 80;
+}
+function isForbiddenReceiptPort(port) {
+  return FETCH_FORBIDDEN_RECEIPT_PORTS.has(port);
+}
+function assertAllowedReceiptPort(url) {
+  const port = receiptDestinationPort(url);
+  if (isForbiddenReceiptPort(port)) {
+    throw new Error(
+      `Receipt URL port is not allowed (${port}). Destination ports follow Node fetch restrictions; http(s) 80/443 remain available.`
+    );
+  }
+}
+function envProxyRaw(env, name) {
+  const lower = env[name];
+  const upper = env[name.toUpperCase()];
+  const pick2 = lower !== void 0 && lower.length > 0 ? lower : upper;
+  if (pick2 === void 0 || pick2.trim().length === 0) {
+    return void 0;
+  }
+  return pick2.trim();
+}
+function shouldBypassReceiptProxy(url, noProxy) {
+  const trimmed = noProxy.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (trimmed === "*") {
+    return true;
+  }
+  const hostname2 = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const port = receiptDestinationPort(url);
+  for (const part of trimmed.split(/[,\s]+/)) {
+    if (part.length === 0) {
+      continue;
+    }
+    const matched = /^(.+):(\d+)$/.exec(part);
+    const entryHost = (matched ? matched[1] : part).toLowerCase();
+    const entryPort = matched ? Number.parseInt(matched[2], 10) : 0;
+    if (entryPort !== 0 && entryPort !== port) {
+      continue;
+    }
+    if (!/^[.*]/.test(entryHost)) {
+      if (hostname2 === entryHost) {
+        return true;
+      }
+    } else if (hostname2.endsWith(entryHost.replace(/^\*/, ""))) {
+      return true;
+    }
+  }
+  return false;
+}
+function selectReceiptProxy(url, env = process.env) {
+  const noProxy = envProxyRaw(env, "no_proxy") ?? "";
+  if (shouldBypassReceiptProxy(url, noProxy)) {
+    return void 0;
+  }
+  const httpsRaw = envProxyRaw(env, "https_proxy");
+  let httpRaw = envProxyRaw(env, "http_proxy");
+  if (env.REQUEST_METHOD !== void 0 && env.REQUEST_METHOD.length > 0) {
+    httpRaw = void 0;
+  }
+  const raw = url.protocol === "https:" ? httpsRaw ?? httpRaw : httpRaw;
+  if (raw === void 0) {
+    return void 0;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw.includes("://") ? raw : `http://${raw}`);
+  } catch {
+    throw new Error("Receipt URL proxy is not a valid URL (HTTP_PROXY / HTTPS_PROXY).");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Receipt URL proxy must be http or https (${parsed.protocol}). SOCKS proxies are not supported; URL receipt uploads need an HTTP(S) proxy or direct egress.`
+    );
+  }
+  if (parsed.hostname.length === 0) {
+    throw new Error("Receipt URL proxy must include a hostname.");
+  }
+  return parsed;
+}
+function bracketAddress(address) {
+  return isIP(address) === 6 ? `[${address}]` : address;
+}
+function hostHeaderFor(hostname2, port, isHttps) {
+  const host = hostname2.includes(":") && !hostname2.startsWith("[") ? `[${hostname2}]` : hostname2;
+  const isDefault = isHttps ? port === 443 : port === 80;
+  return isDefault ? host : `${host}:${port}`;
+}
+function proxyAuthorizationHeader(proxy) {
+  if (proxy.username.length === 0 && proxy.password.length === 0) {
+    return void 0;
+  }
+  const token = Buffer.from(
+    `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
+    "utf8"
+  ).toString("base64");
+  return `Basic ${token}`;
+}
+function proxyConnect(proxy, connectTarget, signal) {
+  return new Promise((resolve, reject) => {
+    const proxyIsHttps = proxy.protocol === "https:";
+    const proxyPort = proxy.port.length > 0 ? Number(proxy.port) : proxyIsHttps ? 443 : 80;
+    const headers = { Host: connectTarget };
+    const auth = proxyAuthorizationHeader(proxy);
+    if (auth !== void 0) {
+      headers["Proxy-Authorization"] = auth;
+    }
+    const transport = proxyIsHttps ? https : http;
+    const proxyHostname = proxy.hostname.replace(/^\[|\]$/g, "");
+    const options = {
+      method: "CONNECT",
+      hostname: proxyHostname,
+      port: proxyPort,
+      path: connectTarget,
+      headers,
+      agent: false,
+      signal
+    };
+    if (proxyIsHttps && isIP(proxyHostname) === 0) {
+      options.servername = proxyHostname;
+    }
+    const req = transport.request(options);
+    const fail = (error2) => {
+      req.destroy();
+      reject(error2 instanceof Error ? error2 : new Error(String(error2)));
+    };
+    req.on("connect", (res, socket) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        socket.destroy();
+        fail(new Error(`Receipt URL proxy CONNECT failed with HTTP ${res.statusCode ?? 0}.`));
+        return;
+      }
+      resolve(socket);
+    });
+    req.on("response", (res) => {
+      res.resume();
+      fail(new Error(`Receipt URL proxy rejected CONNECT with HTTP ${res.statusCode ?? 0}.`));
+    });
+    req.on("error", fail);
+    req.end();
+  });
 }
 function raceAbort(promise, signal) {
   if (signal === void 0) {
@@ -23061,6 +23294,7 @@ async function downloadReceiptFromUrl(sourceUrl, options) {
       options.timeoutMs,
       options.signal,
       options.lookupIps,
+      options.proxyEnv,
       async (res) => {
         if (isRedirectStatus(res.status)) {
           const location = res.headers.get("location");
@@ -23184,29 +23418,68 @@ function decodeHttpBody(res, headers) {
   });
   return decoder;
 }
-function pinnedHttpFetch(url, addresses, init) {
-  const transport = url.protocol === "https:" ? https : http;
+function attachPinnedRequestGuards(req, url, settleReject) {
+  req.on("error", settleReject);
+  req.on("close", () => {
+    settleReject(new Error(`Receipt URL closed before a response (${safeUrlForError(url)}).`));
+  });
+  req.on("upgrade", (_res, socket) => {
+    socket.destroy();
+    settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+  });
+  req.on("information", (info) => {
+    if (info.statusCode === 101) {
+      settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+    }
+  });
+}
+function handlePinnedIncoming(res, method, settleResolve, settleReject) {
+  try {
+    const status = res.statusCode ?? 0;
+    const responseHeaders = incomingToFetchHeaders(res.headers);
+    if (method === "HEAD" || httpStatusMustHaveNullBody(status)) {
+      res.resume();
+      settleResolve(
+        new Response(null, {
+          status,
+          statusText: res.statusMessage ?? "",
+          headers: responseHeaders
+        })
+      );
+      return;
+    }
+    const decoded = decodeHttpBody(res, responseHeaders);
+    const body = Readable.toWeb(decoded);
+    settleResolve(
+      new Response(body, {
+        status,
+        statusText: res.statusMessage ?? "",
+        headers: responseHeaders
+      })
+    );
+  } catch (error2) {
+    res.destroy();
+    settleReject(error2);
+  }
+}
+function pinnedHttpFetch(url, addresses, init, proxyEnv = process.env) {
+  assertAllowedReceiptPort(url);
   const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
   const method = init.method ?? "GET";
+  const destPort = receiptDestinationPort(url);
+  const pinnedIp = addresses[0];
+  const signal = init.signal ?? void 0;
   const headers = { Accept: "*/*", "Accept-Encoding": "identity" };
   if (init.headers !== void 0) {
     new Headers(init.headers).forEach((value, key) => {
       headers[key] = value;
     });
   }
-  const options = {
-    method,
-    agent: false,
-    lookup: pinnedDnsLookup(addresses),
-    signal: init.signal ?? void 0,
-    headers
-  };
-  if (isIP(hostname2) === 0) {
-    options.servername = hostname2;
-  }
+  const proxy = selectReceiptProxy(url, proxyEnv);
   return new Promise((resolve, reject) => {
     let settled = false;
     let req;
+    let tunnel;
     const settleReject = (error2) => {
       if (settled) {
         return;
@@ -23214,6 +23487,9 @@ function pinnedHttpFetch(url, addresses, init) {
       settled = true;
       reject(error2 instanceof Error ? error2 : new Error(String(error2)));
       req?.destroy();
+      if (tunnel !== void 0 && !tunnel.destroyed) {
+        tunnel.destroy();
+      }
     };
     const settleResolve = (response) => {
       if (settled) {
@@ -23222,52 +23498,93 @@ function pinnedHttpFetch(url, addresses, init) {
       settled = true;
       resolve(response);
     };
-    req = transport.request(url, options, (res) => {
-      try {
-        const status = res.statusCode ?? 0;
-        const responseHeaders = incomingToFetchHeaders(res.headers);
-        if (method === "HEAD" || httpStatusMustHaveNullBody(status)) {
-          res.resume();
-          settleResolve(
-            new Response(null, {
-              status,
-              statusText: res.statusMessage ?? "",
-              headers: responseHeaders
-            })
+    const onRes = (res) => {
+      handlePinnedIncoming(res, method, settleResolve, settleReject);
+    };
+    if (proxy === void 0) {
+      const transport = url.protocol === "https:" ? https : http;
+      const options = {
+        method,
+        agent: false,
+        lookup: pinnedDnsLookup(addresses),
+        signal,
+        headers
+      };
+      if (isIP(hostname2) === 0) {
+        options.servername = hostname2;
+      }
+      req = transport.request(url, options, onRes);
+      attachPinnedRequestGuards(req, url, settleReject);
+      req.end();
+      return;
+    }
+    const proxyAuth = proxyAuthorizationHeader(proxy);
+    const originIsHttps = url.protocol === "https:";
+    if (!originIsHttps) {
+      const proxyIsHttps = proxy.protocol === "https:";
+      const proxyPort = proxy.port.length > 0 ? Number(proxy.port) : proxyIsHttps ? 443 : 80;
+      const proxyHeaders = {
+        ...headers,
+        Host: hostHeaderFor(hostname2, destPort, false)
+      };
+      if (proxyAuth !== void 0) {
+        proxyHeaders["Proxy-Authorization"] = proxyAuth;
+      }
+      const proxyHostname = proxy.hostname.replace(/^\[|\]$/g, "");
+      const options = {
+        method,
+        protocol: proxy.protocol,
+        hostname: proxyHostname,
+        port: proxyPort,
+        path: `http://${bracketAddress(pinnedIp)}:${destPort}${url.pathname}${url.search}`,
+        headers: proxyHeaders,
+        agent: false,
+        signal
+      };
+      if (proxyIsHttps && isIP(proxyHostname) === 0) {
+        options.servername = proxyHostname;
+      }
+      const transport = proxyIsHttps ? https : http;
+      req = transport.request(options, onRes);
+      attachPinnedRequestGuards(req, url, settleReject);
+      req.end();
+      return;
+    }
+    const connectTarget = `${bracketAddress(pinnedIp)}:${destPort}`;
+    void proxyConnect(proxy, connectTarget, signal).then((plain) => {
+      tunnel = plain;
+      const tlsSock = tls.connect(
+        {
+          socket: plain,
+          host: hostname2,
+          servername: isIP(hostname2) === 0 ? hostname2 : void 0,
+          ALPNProtocols: ["http/1.1"]
+        },
+        () => {
+          req = http.request(
+            {
+              protocol: "http:",
+              hostname: hostname2,
+              port: destPort,
+              path: `${url.pathname}${url.search}`,
+              method,
+              headers,
+              agent: false,
+              signal,
+              createConnection: () => tlsSock
+            },
+            onRes
           );
-          return;
+          attachPinnedRequestGuards(req, url, settleReject);
+          req.end();
         }
-        const decoded = decodeHttpBody(res, responseHeaders);
-        const body = Readable.toWeb(decoded);
-        settleResolve(
-          new Response(body, {
-            status,
-            statusText: res.statusMessage ?? "",
-            headers: responseHeaders
-          })
-        );
-      } catch (error2) {
-        res.destroy();
-        settleReject(error2);
-      }
-    });
-    req.on("error", settleReject);
-    req.on("close", () => {
-      settleReject(new Error(`Receipt URL closed before a response (${safeUrlForError(url)}).`));
-    });
-    req.on("upgrade", (_res, socket) => {
-      socket.destroy();
-      settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
-    });
-    req.on("information", (info) => {
-      if (info.statusCode === 101) {
-        settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
-      }
-    });
-    req.end();
+      );
+      tunnel = tlsSock;
+      tlsSock.on("error", settleReject);
+    }).catch(settleReject);
   });
 }
-async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, onResponse) {
+async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, proxyEnv, onResponse) {
   const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
   const controller = new AbortController();
   const onExternalAbort = () => {
@@ -23280,14 +23597,17 @@ async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, onRes
       external.addEventListener("abort", onExternalAbort);
     }
   }
+  let deadlineExpired = false;
   let timer;
   if (useTimeout) {
     timer = setTimeout(() => {
+      deadlineExpired = true;
       controller.abort();
     }, timeoutMs);
   }
   try {
     const addresses = await assertPublicReceiptUrl(url, lookupIps, controller.signal);
+    assertAllowedReceiptPort(url);
     const requestInit = {
       method: "GET",
       redirect: "manual",
@@ -23297,14 +23617,17 @@ async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, onRes
       },
       signal: controller.signal
     };
-    const response = fetchImpl === void 0 ? await pinnedHttpFetch(url, addresses, requestInit) : await fetchImpl(url, requestInit);
+    const response = fetchImpl === void 0 ? await pinnedHttpFetch(url, addresses, requestInit, proxyEnv) : await fetchImpl(url, requestInit);
     return await onResponse(response);
   } catch (error2) {
-    if (isAbortError(error2)) {
-      if (external?.aborted) {
-        throw abortError();
-      }
+    if (deadlineExpired) {
       throw new Error(`Receipt URL fetch timed out after ${timeoutMs}ms (${safeUrlForError(url)}).`);
+    }
+    if (external?.aborted) {
+      throw abortError();
+    }
+    if (isAbortError(error2)) {
+      throw abortError();
     }
     throw error2;
   } finally {
@@ -23365,7 +23688,8 @@ async function uploadExpenseReceipt(client, input, io = {}) {
       timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       signal: io.signal,
       maxBytes,
-      lookupIps: io.lookupIps ?? defaultLookupIps
+      lookupIps: io.lookupIps ?? defaultLookupIps,
+      proxyEnv: io.proxyEnv ?? process.env
     });
     bytes = downloaded.bytes;
     filenameHint = downloaded.filenameHint;
@@ -23727,7 +24051,7 @@ function registerHarvestRestTools(server, client) {
     "upload_expense_receipt",
     {
       title: "Upload expense receipt",
-      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host; Node fetch-restricted ports are blocked; HTTP_PROXY/HTTPS_PROXY/NO_PROXY are honored while still pinning the validated destination IP). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
       inputSchema: uploadExpenseReceiptFieldsSchema
     },
     async (args, extra) => runTool(
