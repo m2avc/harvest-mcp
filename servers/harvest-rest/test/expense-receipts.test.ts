@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import dns from "node:dns";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net, { type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import tls from "node:tls";
 import { gzipSync } from "node:zlib";
 
 import {
@@ -99,8 +101,13 @@ function parseConnectDestination(args: unknown[]): { host: string | undefined; p
   return { host: undefined, port: undefined };
 }
 
+function isLoopbackConnectHost(host: string | undefined): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
 async function withInterceptedTcpConnect<T>(
   run: (attempts: Array<{ host: string | undefined; port: number | undefined }>) => Promise<T>,
+  options?: { allowLoopback?: boolean },
 ): Promise<T> {
   const originalConnect = net.Socket.prototype.connect;
   const attempts: Array<{ host: string | undefined; port: number | undefined }> = [];
@@ -110,6 +117,9 @@ async function withInterceptedTcpConnect<T>(
   ): Socket {
     const connectArgs = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
     const dest = parseConnectDestination(connectArgs);
+    if (options?.allowLoopback === true && isLoopbackConnectHost(dest.host)) {
+      return originalConnect.apply(this, args as never);
+    }
     const first = connectArgs[0];
     const lookup =
       typeof first === "object" && first !== null
@@ -145,6 +155,73 @@ async function withInterceptedTcpConnect<T>(
   } finally {
     net.Socket.prototype.connect = originalConnect;
   }
+}
+
+async function mintSelfSignedCert(commonName: string): Promise<{ cert: string; key: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "receipt-tls-"));
+  const keyPath = join(dir, "key.pem");
+  const certPath = join(dir, "cert.pem");
+  try {
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        keyPath,
+        "-out",
+        certPath,
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        `/CN=${commonName}`,
+        "-addext",
+        `subjectAltName=DNS:${commonName}`,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    return {
+      cert: await readFile(certPath, "utf8"),
+      key: await readFile(keyPath, "utf8"),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function parseOriginHttpHead(buf: Buffer): { url: string | undefined; host: string | undefined } | undefined {
+  const headerEnd = buf.indexOf("\r\n\r\n");
+  if (headerEnd === -1) {
+    return undefined;
+  }
+  const lines = buf.subarray(0, headerEnd).toString("utf8").split("\r\n");
+  const requestLine = lines[0] ?? "";
+  return {
+    url: requestLine.split(" ")[1],
+    host: lines.find((line) => line.toLowerCase().startsWith("host:"))?.slice(5).trim(),
+  };
+}
+
+function writeJpegReceipt(socket: { write: (chunk: string | Buffer) => unknown; end: () => void }): void {
+  const body = Buffer.from(JPEG);
+  socket.write(`HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${body.byteLength}\r\n\r\n`);
+  socket.write(body);
+  socket.end();
+}
+
+async function closeHttpServer(server: http.Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
 }
 
 describe("receipt magic-byte sniff", () => {
@@ -659,6 +736,77 @@ describe("upload_expense_receipt", () => {
           resolve();
         });
       });
+    }
+  });
+
+  it("reuses the CONNECT TLS tunnel for the origin GET and does not open a second destination connection", { timeout: 3000 }, async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const { cert, key } = await mintSelfSignedCert("cdn.example");
+    const connects: string[] = [];
+    const tunneledGets: Array<{ url: string | undefined; host: string | undefined }> = [];
+    const proxy = http.createServer((_req, res) => {
+      res.writeHead(500);
+      res.end();
+    });
+    const tlsServer = tls.createServer({ cert, key, ALPNProtocols: ["http/1.1"] }, (cleartext) => {
+      let buf = Buffer.alloc(0);
+      cleartext.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const head = parseOriginHttpHead(buf);
+        if (head === undefined) {
+          return;
+        }
+        tunneledGets.push(head);
+        writeJpegReceipt(cleartext);
+      });
+    });
+    proxy.on("connect", (req, clientSocket) => {
+      connects.push(req.url ?? "");
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      tlsServer.emit("connection", clientSocket);
+    });
+    await new Promise<void>((resolve) => {
+      proxy.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = proxy.address() as AddressInfo;
+    const proxyEnv = { HTTPS_PROXY: `http://127.0.0.1:${port}` };
+    try {
+      const originAttempts = await withInterceptedTcpConnect(
+        async (attempts) => {
+          const result = await uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 15296442,
+              url: "https://cdn.example/receipt.jpg",
+            }),
+            {
+              lookupIps: publicLookup,
+              proxyEnv,
+              fetchUrl: (input, init) =>
+                pinnedHttpFetch(
+                  new URL(requestUrl(input)),
+                  ["203.0.113.10"],
+                  init ?? {},
+                  proxyEnv,
+                  { ca: cert },
+                ),
+            },
+          );
+          assert.equal(result.expense_id, 15296442);
+          return attempts;
+        },
+        { allowLoopback: true },
+      );
+      assert.deepEqual(connects, ["203.0.113.10:443"]);
+      assert.equal(tunneledGets.length, 1);
+      assert.equal(tunneledGets[0]?.url, "/receipt.jpg");
+      assert.equal(tunneledGets[0]?.host, "cdn.example");
+      assert.equal(originAttempts.length, 0);
+      assert.equal(requests.length, 1);
+    } finally {
+      tlsServer.close();
+      proxy.closeAllConnections();
+      await closeHttpServer(proxy);
     }
   });
 

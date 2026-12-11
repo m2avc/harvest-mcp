@@ -23465,7 +23465,7 @@ function handlePinnedIncoming(res, method, settleResolve, settleReject) {
     settleReject(error2);
   }
 }
-function pinnedHttpFetch(url, addresses, init, proxyEnv = process.env) {
+function pinnedHttpFetch(url, addresses, init, proxyEnv = process.env, originTls) {
   assertAllowedReceiptPort(url);
   const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
   const method = init.method ?? "GET";
@@ -23550,24 +23550,29 @@ function pinnedHttpFetch(url, addresses, init, proxyEnv = process.env) {
         startOriginRequest(plain);
         return;
       }
+      if (signal?.aborted) {
+        settleReject(abortError());
+        return;
+      }
+      signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
       const tlsSock = tls.connect(
         {
           socket: plain,
           host: hostname2,
           servername: isIP(hostname2) === 0 ? hostname2 : void 0,
-          ALPNProtocols: ["http/1.1"]
+          ALPNProtocols: ["http/1.1"],
+          ...originTls
         },
         () => {
+          if (settled) {
+            tlsSock.destroy();
+            return;
+          }
           startOriginRequest(tlsSock);
         }
       );
       tunnel = tlsSock;
       tlsSock.on("error", settleReject);
-      if (signal?.aborted) {
-        settleReject(abortError());
-      } else {
-        signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
-      }
     }).catch(settleReject);
   });
 }

@@ -930,6 +930,7 @@ export function pinnedHttpFetch(
   addresses: string[],
   init: RequestInit,
   proxyEnv: NodeJS.ProcessEnv = process.env,
+  originTls?: Pick<tls.ConnectionOptions, "ca">,
 ): Promise<Response> {
   assertAllowedReceiptPort(url);
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
@@ -1020,24 +1021,29 @@ export function pinnedHttpFetch(
           startOriginRequest(plain);
           return;
         }
+        if (signal?.aborted) {
+          settleReject(abortError());
+          return;
+        }
+        signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
         const tlsSock = tls.connect(
           {
             socket: plain,
             host: hostname,
             servername: isIP(hostname) === 0 ? hostname : undefined,
             ALPNProtocols: ["http/1.1"],
+            ...originTls,
           },
           () => {
+            if (settled) {
+              tlsSock.destroy();
+              return;
+            }
             startOriginRequest(tlsSock);
           },
         );
         tunnel = tlsSock;
         tlsSock.on("error", settleReject);
-        if (signal?.aborted) {
-          settleReject(abortError());
-        } else {
-          signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
-        }
       })
       .catch(settleReject);
   });
