@@ -56,6 +56,18 @@ describe("HarvestClient", () => {
     assert.deepEqual(requests[0]?.bodyJson, { amount: 10, notes: "keep" });
   });
 
+  it("sends FormData as multipart without JSON Content-Type", async () => {
+    const { client, requests } = createMockClient({ responseBody: { id: 1, receipt: { file_name: "r.jpg" } } });
+    const form = new FormData();
+    form.append("receipt", new File([new Uint8Array([0xff, 0xd8, 0xff])], "r.jpg", { type: "image/jpeg" }));
+    await client.request({ method: "PATCH", path: "/expenses/9", body: form });
+
+    assert.equal(requests[0]?.url, "https://api.harvestapp.com/v2/expenses/9");
+    assert.equal(requests[0]?.headers["content-type"], undefined);
+    assert.equal(requests[0]?.bodyJson, undefined);
+    assert.equal(requests[0]?.formData?.get("receipt") instanceof Blob, true);
+  });
+
   it("returns a status envelope for empty success bodies", async () => {
     const { client } = createMockClient({ status: 200, responseText: "" });
     const result = await client.request({ method: "DELETE", path: "/invoices/1" });

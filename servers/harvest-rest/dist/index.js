@@ -3336,8 +3336,8 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP) {
-      const re = isIP ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
+    function reescapeHostDelimiters(host, isIP2) {
+      const re = isIP2 ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re.lastIndex = 0;
       return host.replace(re, (ch) => HOST_DELIMS[ch]);
     }
@@ -3728,7 +3728,7 @@ var require_schemes = __commonJS({
       urnComponent.nss = (uuidComponent.uuid || "").toLowerCase();
       return urnComponent;
     }
-    var http = (
+    var http2 = (
       /** @type {SchemeHandler} */
       {
         scheme: "http",
@@ -3737,11 +3737,11 @@ var require_schemes = __commonJS({
         serialize: httpSerialize
       }
     );
-    var https = (
+    var https2 = (
       /** @type {SchemeHandler} */
       {
         scheme: "https",
-        domainHost: http.domainHost,
+        domainHost: http2.domainHost,
         parse: httpParse,
         serialize: httpSerialize
       }
@@ -3785,8 +3785,8 @@ var require_schemes = __commonJS({
     var SCHEMES = (
       /** @type {Record<SchemeName, SchemeHandler>} */
       {
-        http,
-        https,
+        http: http2,
+        https: https2,
         ws,
         wss,
         urn,
@@ -4026,8 +4026,8 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+    function canonicalizeHost(parsed, options, schemeHandler, isIP2) {
+      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP2 === false && nonSimpleDomain(parsed.host)) {
         try {
           parsed.host = new URL("http://" + parsed.host).hostname;
         } catch (e) {
@@ -4054,7 +4054,7 @@ var require_fast_uri = __commonJS({
       let malformedHost = false;
       let malformedIPLiteral = false;
       let malformedScheme = false;
-      let isIP = false;
+      let isIP2 = false;
       if (options.reference === "suffix") {
         if (options.scheme) {
           uri = options.scheme + ":" + uri;
@@ -4117,15 +4117,15 @@ var require_fast_uri = __commonJS({
             const bracketedIPLiteral = isIPLiteral(parsed.host);
             const hasIPLiteralBracket = parsed.host.indexOf("[") !== -1 || parsed.host.indexOf("]") !== -1;
             const ipv6result = normalizeIPv6(parsed.host);
-            isIP = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
+            isIP2 = ipv6result.isIPV6 || ipv6result.isIPVFuture === true;
             malformedIPLiteral = hasIPLiteralBracket && (!bracketedIPLiteral || ipv6result.error === true);
-            parsed.host = isIP ? ipv6result.host : ipv6result.host.toLowerCase();
+            parsed.host = isIP2 ? ipv6result.host : ipv6result.host.toLowerCase();
             if (malformedIPLiteral) {
               parsed.error = parsed.error || "URI host is malformed.";
               malformedAuthorityOrPort = true;
             }
           } else {
-            isIP = true;
+            isIP2 = true;
           }
         }
         if (parsed.scheme === void 0 && parsed.userinfo === void 0 && parsed.host === void 0 && parsed.port === void 0 && parsed.query === void 0 && !parsed.path) {
@@ -4142,13 +4142,13 @@ var require_fast_uri = __commonJS({
         }
         const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP2);
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (uri.indexOf("%") !== -1) {
             if (parsed.host !== void 0 && !malformedIPLiteral) {
-              const host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
-              parsed.host = reescapeHostDelimiters(host, isIP);
+              const host = isIP2 ? parsed.host : normalizePercentEncoding(parsed.host, true);
+              parsed.host = reescapeHostDelimiters(host, isIP2);
             }
           }
           if (parsed.path) {
@@ -21434,7 +21434,7 @@ var StdioServerTransport = class {
 // ../../package.json
 var package_default = {
   name: "m2avc-harvest-mcp",
-  version: "0.4.0",
+  version: "0.5.0",
   private: true,
   description: "Marketplace plugin semver \u2014 single source of truth for harvest-rest User-Agent (m2avc-harvest-mcp/<semver> (mn@m2avc.com)). Keep plugin.json and servers/harvest-rest/package.json versions equal. Never put tokens here."
 };
@@ -21633,7 +21633,7 @@ function parseRetryAfterMs(header, nowMs = Date.now()) {
 function harvestStatusHint(status) {
   switch (status) {
     case 400:
-      return "Bad Request. Harvest requires User-Agent = integration app name + author contact link or email (https://help.getharvest.com/api-v2/introduction/overview/general/). GET parameters belong in the query string; POST/PATCH JSON bodies require Content-Type: application/json.";
+      return "Bad Request. Harvest requires User-Agent = integration app name + author contact link or email (https://help.getharvest.com/api-v2/introduction/overview/general/). GET parameters belong in the query string; POST/PATCH JSON bodies require Content-Type: application/json; expense receipt uploads use multipart/form-data.";
     case 403:
       return "Forbidden. The object was found but this token's user is not allowed to perform the request.";
     case 404:
@@ -21719,7 +21719,9 @@ var HarvestClient = class {
       Accept: "application/json"
     };
     let serializedBody;
-    if (init.body !== void 0) {
+    if (init.body instanceof FormData) {
+      serializedBody = init.body;
+    } else if (init.body !== void 0) {
       headers["Content-Type"] = "application/json";
       serializedBody = JSON.stringify(init.body);
     }
@@ -22647,6 +22649,764 @@ async function deleteInvoice(client, invoiceId) {
   });
 }
 
+// src/tools/expense-receipts.ts
+import dns from "node:dns";
+import { readFile, stat } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import { BlockList, isIP } from "node:net";
+import { basename } from "node:path";
+import { pipeline, Readable } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
+var MAX_RECEIPT_BYTES = 8 * 1024 * 1024;
+var MAX_RECEIPT_REDIRECTS = 10;
+var RECEIPT_CONTENT_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/heic",
+  "application/pdf"
+];
+var receiptContentTypeSchema = external_exports.enum(RECEIPT_CONTENT_TYPES);
+var HEIC_BRANDS = /* @__PURE__ */ new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"]);
+var HEIF_CONTAINER_BRANDS = /* @__PURE__ */ new Set(["mif1", "msf1", "miaf"]);
+var uploadExpenseReceiptFieldsSchema = external_exports.object({
+  expense_id: external_exports.coerce.number().int().positive(),
+  file_path: external_exports.string().min(1).optional(),
+  url: external_exports.string().min(1).optional(),
+  filename: external_exports.string().min(1).max(255).optional(),
+  content_type: receiptContentTypeSchema.optional()
+}).strict();
+var uploadExpenseReceiptInputSchema = uploadExpenseReceiptFieldsSchema.superRefine((value, ctx) => {
+  const hasPath = value.file_path !== void 0;
+  const hasUrl = value.url !== void 0;
+  if (hasPath === hasUrl) {
+    ctx.addIssue({
+      code: external_exports.ZodIssueCode.custom,
+      message: "Provide exactly one receipt source: file_path (a local file readable by the harvest-rest process) or url (http/https). Do not pass both.",
+      path: hasPath ? ["url"] : ["file_path"]
+    });
+  }
+});
+var deleteExpenseReceiptInputSchema = external_exports.object({
+  expense_id: external_exports.coerce.number().int().positive(),
+  confirm: external_exports.literal(true)
+}).strict();
+var BLOCKED_DESTINATIONS = new BlockList();
+BLOCKED_DESTINATIONS.addSubnet("0.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("10.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("100.64.0.0", 10, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("127.0.0.0", 8, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("169.254.0.0", 16, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("172.16.0.0", 12, "ipv4");
+BLOCKED_DESTINATIONS.addSubnet("192.168.0.0", 16, "ipv4");
+BLOCKED_DESTINATIONS.addAddress("::", "ipv6");
+BLOCKED_DESTINATIONS.addAddress("::1", "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("fc00::", 7, "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("fe80::", 10, "ipv6");
+BLOCKED_DESTINATIONS.addSubnet("ff00::", 8, "ipv6");
+var MAX_CONTENT_DISPOSITION_CHARS = 1024;
+function blockedDestinationError(hostname2) {
+  return new Error(
+    `Receipt URL host is not allowed (${hostname2}). Loopback, private, link-local, unique-local, and metadata addresses are rejected on the initial URL and every redirect.`
+  );
+}
+function ipv4MappedAddress(address) {
+  const lower = address.toLowerCase();
+  if (!lower.startsWith("::ffff:")) {
+    return void 0;
+  }
+  const rest = address.slice("::ffff:".length);
+  if (isIP(rest) === 4) {
+    return rest;
+  }
+  const halves = rest.split(":");
+  if (halves.length === 2 && halves.every((part) => /^[0-9a-fA-F]{1,4}$/.test(part))) {
+    const high = Number.parseInt(halves[0], 16);
+    const low = Number.parseInt(halves[1], 16);
+    return `${high >> 8 & 255}.${high & 255}.${low >> 8 & 255}.${low & 255}`;
+  }
+  return void 0;
+}
+function isBlockedReceiptIp(address) {
+  const mapped = ipv4MappedAddress(address);
+  if (mapped !== void 0) {
+    return isBlockedReceiptIp(mapped);
+  }
+  const version2 = isIP(address);
+  if (version2 === 4) {
+    return BLOCKED_DESTINATIONS.check(address, "ipv4");
+  }
+  if (version2 === 6) {
+    return BLOCKED_DESTINATIONS.check(address, "ipv6");
+  }
+  return true;
+}
+function isBlockedReceiptHostname(hostname2) {
+  const host = hostname2.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "metadata.google.internal" || host.endsWith(".metadata.google.internal")) {
+    return true;
+  }
+  return false;
+}
+function raceAbort(promise, signal) {
+  if (signal === void 0) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(abortError());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort);
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error2) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error2);
+      }
+    );
+  });
+}
+async function defaultLookupIps(hostname2, signal) {
+  throwIfAborted(signal);
+  const records = await raceAbort(
+    new Promise((resolve, reject) => {
+      dns.lookup(hostname2, { all: true, verbatim: true }, (error2, addresses) => {
+        if (error2) {
+          reject(error2);
+          return;
+        }
+        resolve(addresses);
+      });
+    }),
+    signal
+  );
+  return records.map((record2) => record2.address);
+}
+async function assertPublicReceiptUrl(url, lookupIps = defaultLookupIps, signal) {
+  throwIfAborted(signal);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
+  }
+  const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
+  if (hostname2.length === 0) {
+    throw new Error("url must include a hostname.");
+  }
+  if (isBlockedReceiptHostname(hostname2)) {
+    throw blockedDestinationError(hostname2);
+  }
+  if (isIP(hostname2) !== 0) {
+    if (isBlockedReceiptIp(hostname2)) {
+      throw blockedDestinationError(hostname2);
+    }
+    return [hostname2];
+  }
+  let addresses;
+  try {
+    addresses = await raceAbort(Promise.resolve(lookupIps(hostname2, signal)), signal);
+  } catch (error2) {
+    if (isAbortError(error2)) {
+      throw error2;
+    }
+    const message = error2 instanceof Error ? error2.message : String(error2);
+    throw new Error(`Receipt URL host could not be resolved (${hostname2}): ${message}`);
+  }
+  if (addresses.length === 0 || addresses.some((address) => isBlockedReceiptIp(address))) {
+    throw blockedDestinationError(hostname2);
+  }
+  return addresses;
+}
+function extensionForReceiptType(type) {
+  switch (type) {
+    case "image/jpeg":
+      return "jpg";
+    case "image/png":
+      return "png";
+    case "image/gif":
+      return "gif";
+    case "image/heic":
+      return "heic";
+    case "application/pdf":
+      return "pdf";
+    default: {
+      const _never2 = type;
+      return _never2;
+    }
+  }
+}
+function bytesStartWith(bytes, signature) {
+  if (bytes.length < signature.length) {
+    return false;
+  }
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[i] !== signature[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+function readFourCc(bytes, offset) {
+  if (offset + 4 > bytes.length) {
+    return void 0;
+  }
+  return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+}
+function ftypBrands(bytes) {
+  if (bytes.length < 12 || readFourCc(bytes, 4) !== "ftyp") {
+    return [];
+  }
+  const boxSize = bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3];
+  const end = boxSize === 0 ? bytes.length : Math.min(bytes.length, boxSize);
+  const brands = [];
+  const major = readFourCc(bytes, 8);
+  if (major) {
+    brands.push(major);
+  }
+  for (let offset = 16; offset + 4 <= end; offset += 4) {
+    const brand = readFourCc(bytes, offset);
+    if (brand) {
+      brands.push(brand);
+    }
+  }
+  return brands;
+}
+function isHeicFtyp(bytes) {
+  const brands = ftypBrands(bytes);
+  if (brands.length === 0) {
+    return false;
+  }
+  if (brands.some((brand) => brand === "avif" || brand === "avis")) {
+    return false;
+  }
+  if (brands.some((brand) => HEIC_BRANDS.has(brand))) {
+    return true;
+  }
+  return brands.some((brand) => HEIF_CONTAINER_BRANDS.has(brand));
+}
+function sniffReceiptContentType(bytes) {
+  if (bytes.length < 12) {
+    return void 0;
+  }
+  if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) {
+    return "image/jpeg";
+  }
+  if (bytesStartWith(bytes, [137, 80, 78, 71, 13, 10, 26, 10])) {
+    return "image/png";
+  }
+  if (bytes[0] === 71 && bytes[1] === 73 && bytes[2] === 70 && bytes[3] === 56 && (bytes[4] === 55 || bytes[4] === 57) && bytes[5] === 97) {
+    return "image/gif";
+  }
+  if (bytes[0] === 37 && bytes[1] === 80 && bytes[2] === 68 && bytes[3] === 70) {
+    return "application/pdf";
+  }
+  let pdfOffset = 0;
+  if (bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191) {
+    pdfOffset = 3;
+  }
+  while (pdfOffset < Math.min(bytes.length, 1024) && bytes[pdfOffset] <= 32) {
+    pdfOffset += 1;
+  }
+  if (pdfOffset > 0 && bytes[pdfOffset] === 37 && bytes[pdfOffset + 1] === 80 && bytes[pdfOffset + 2] === 68 && bytes[pdfOffset + 3] === 70) {
+    return "application/pdf";
+  }
+  if (isHeicFtyp(bytes)) {
+    return "image/heic";
+  }
+  return void 0;
+}
+function sanitizeReceiptFilename(raw, type) {
+  const fallback = `receipt.${extensionForReceiptType(type)}`;
+  if (raw === void 0) {
+    return fallback;
+  }
+  const base = basename(raw.replace(/\\/g, "/")).replace(/[\u0000-\u001f]/g, "").trim();
+  if (base.length === 0 || base === "." || base === "..") {
+    return fallback;
+  }
+  return base.slice(0, 255);
+}
+function filenameFromContentDisposition(header) {
+  if (header === null || header === void 0 || header.length > MAX_CONTENT_DISPOSITION_CHARS) {
+    return void 0;
+  }
+  const encoded = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(header);
+  if (encoded?.[1]) {
+    const value = encoded[1].trim().replace(/^["']|["']$/g, "");
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  }
+  const plain = /filename\s*=\s*("(?:\\.|[^"\\])*"|[^;]+)/i.exec(header);
+  if (!plain?.[1]) {
+    return void 0;
+  }
+  return plain[1].trim().replace(/^["']|["']$/g, "").replace(/\\"/g, '"');
+}
+function safeUrlForError(url) {
+  return `${url.origin}${url.pathname}`;
+}
+function assertHttpUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("url must be an absolute http or https URL.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("url must be an http or https URL. Other schemes are not fetched, and no auth headers are forwarded.");
+  }
+  if (parsed.hostname.length === 0) {
+    throw new Error("url must include a hostname.");
+  }
+  return parsed;
+}
+function isRedirectStatus(status) {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+async function cancelBody(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+  }
+}
+async function readResponseBytesCapped(response, maxBytes) {
+  const lengthHeader = response.headers.get("content-length");
+  if (lengthHeader !== null && /^\d+$/.test(lengthHeader.trim())) {
+    const declared = Number(lengthHeader.trim());
+    if (declared > maxBytes) {
+      await cancelBody(response);
+      throw receiptTooLargeError(declared, maxBytes);
+    }
+  }
+  if (response.body === null) {
+    const buffer = new Uint8Array(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      throw receiptTooLargeError(buffer.byteLength, maxBytes);
+    }
+    return buffer;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (value === void 0) {
+      continue;
+    }
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw receiptTooLargeError(total, maxBytes);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+function receiptTooLargeError(actual, maxBytes) {
+  return new Error(
+    `Receipt is ${actual} bytes; maximum allowed is ${maxBytes} bytes (8 MB). Harvest API v2 does not document a receipt size limit.`
+  );
+}
+function receiptTypeError() {
+  return new Error(
+    `Receipt must be JPEG, PNG, GIF, HEIC, or PDF (detected from file bytes, not the file extension). Allowed content types: ${RECEIPT_CONTENT_TYPES.join(", ")}.`
+  );
+}
+async function defaultReadLocalFile(filePath, maxBytes) {
+  let fileStat;
+  try {
+    fileStat = await stat(filePath);
+  } catch (error2) {
+    const message = error2 instanceof Error ? error2.message : String(error2);
+    throw new Error(`Cannot read receipt file_path (${filePath}): ${message}`);
+  }
+  if (!fileStat.isFile()) {
+    throw new Error(`file_path must point to a regular file readable by the harvest-rest process (${filePath}).`);
+  }
+  if (fileStat.size > maxBytes) {
+    throw receiptTooLargeError(fileStat.size, maxBytes);
+  }
+  return new Uint8Array(await readFile(filePath));
+}
+async function downloadReceiptFromUrl(sourceUrl, options) {
+  throwIfAborted(options.signal);
+  let current = assertHttpUrl(sourceUrl);
+  const maxAttempts = MAX_RECEIPT_REDIRECTS + 1;
+  for (let hop = 0; hop < maxAttempts; hop += 1) {
+    throwIfAborted(options.signal);
+    const response = await fetchUrlHop(
+      options.fetchImpl,
+      current,
+      options.timeoutMs,
+      options.signal,
+      options.lookupIps,
+      async (res) => {
+        if (isRedirectStatus(res.status)) {
+          const location = res.headers.get("location");
+          await cancelBody(res);
+          if (location === null || location.trim().length === 0) {
+            throw new Error(`Receipt URL redirected without a Location header (${safeUrlForError(current)}).`);
+          }
+          let next;
+          try {
+            next = new URL(location, current);
+          } catch {
+            throw new Error(`Receipt URL redirected to an invalid Location (${safeUrlForError(current)}).`);
+          }
+          if (next.protocol !== "http:" && next.protocol !== "https:") {
+            throw new Error(
+              `Receipt URL redirected to a non-http(s) Location (${next.protocol}). Auth headers are never forwarded.`
+            );
+          }
+          return { kind: "redirect", next };
+        }
+        if (!res.ok) {
+          await cancelBody(res);
+          throw new Error(`Receipt URL returned HTTP ${res.status} (${safeUrlForError(current)}).`);
+        }
+        const filenameHint = filenameFromContentDisposition(res.headers.get("content-disposition")) ?? filenameFromPathname(current.pathname);
+        const bytes = await readResponseBytesCapped(res, options.maxBytes);
+        return { kind: "body", bytes, filenameHint };
+      }
+    );
+    if (response.kind === "redirect") {
+      current = response.next;
+      continue;
+    }
+    return { bytes: response.bytes, filenameHint: response.filenameHint };
+  }
+  throw new Error(`Receipt URL exceeded ${MAX_RECEIPT_REDIRECTS} redirects (${safeUrlForError(current)}).`);
+}
+function filenameFromPathname(pathname) {
+  const base = basename(pathname);
+  if (base.length === 0 || base === "/" || base === "." || base === "..") {
+    return void 0;
+  }
+  try {
+    return decodeURIComponent(base);
+  } catch {
+    return base;
+  }
+}
+function pinnedDnsLookup(addresses) {
+  const entries = addresses.map((address) => ({
+    address,
+    family: isIP(address) === 6 ? 6 : 4
+  }));
+  return (hostname2, options, callback) => {
+    const cb = typeof options === "function" ? options : callback;
+    const opts = typeof options === "function" || options === void 0 ? {} : options;
+    if (typeof cb !== "function") {
+      return;
+    }
+    if (opts.all === true) {
+      cb(null, entries);
+      return;
+    }
+    const first = entries[0];
+    cb(null, first.address, first.family);
+  };
+}
+function incomingToFetchHeaders(raw) {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === void 0) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(key, item);
+      }
+    } else {
+      headers.append(key, value);
+    }
+  }
+  return headers;
+}
+function httpStatusMustHaveNullBody(status) {
+  return status === 101 || status === 103 || status === 204 || status === 205 || status === 304;
+}
+function compressedDecoderFor(encoding) {
+  if (encoding === "gzip" || encoding === "x-gzip") {
+    return createGunzip();
+  }
+  if (encoding === "deflate") {
+    return createInflate();
+  }
+  if (encoding === "br") {
+    return createBrotliDecompress();
+  }
+  throw new Error(`Receipt URL used an unsupported Content-Encoding (${encoding}).`);
+}
+function decodeHttpBody(res, headers) {
+  const encoding = String(res.headers["content-encoding"] ?? "").split(",")[0]?.trim().toLowerCase();
+  if (encoding === void 0 || encoding.length === 0 || encoding === "identity") {
+    return res;
+  }
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  const decoder = compressedDecoderFor(encoding);
+  const destroySource = () => {
+    if (!res.destroyed) {
+      res.destroy();
+    }
+  };
+  decoder.on("close", destroySource);
+  decoder.on("error", destroySource);
+  pipeline(res, decoder, (error2) => {
+    if (error2 !== null && error2 !== void 0) {
+      if (!decoder.destroyed) {
+        decoder.destroy(error2);
+      }
+      destroySource();
+    }
+  });
+  return decoder;
+}
+function pinnedHttpFetch(url, addresses, init) {
+  const transport = url.protocol === "https:" ? https : http;
+  const hostname2 = url.hostname.replace(/^\[|\]$/g, "");
+  const method = init.method ?? "GET";
+  const headers = { Accept: "*/*", "Accept-Encoding": "identity" };
+  if (init.headers !== void 0) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers[key] = value;
+    });
+  }
+  const options = {
+    method,
+    agent: false,
+    lookup: pinnedDnsLookup(addresses),
+    signal: init.signal ?? void 0,
+    headers
+  };
+  if (isIP(hostname2) === 0) {
+    options.servername = hostname2;
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let req;
+    const settleReject = (error2) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(error2 instanceof Error ? error2 : new Error(String(error2)));
+      req?.destroy();
+    };
+    const settleResolve = (response) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(response);
+    };
+    req = transport.request(url, options, (res) => {
+      try {
+        const status = res.statusCode ?? 0;
+        const responseHeaders = incomingToFetchHeaders(res.headers);
+        if (method === "HEAD" || httpStatusMustHaveNullBody(status)) {
+          res.resume();
+          settleResolve(
+            new Response(null, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders
+            })
+          );
+          return;
+        }
+        const decoded = decodeHttpBody(res, responseHeaders);
+        const body = Readable.toWeb(decoded);
+        settleResolve(
+          new Response(body, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: responseHeaders
+          })
+        );
+      } catch (error2) {
+        res.destroy();
+        settleReject(error2);
+      }
+    });
+    req.on("error", settleReject);
+    req.on("close", () => {
+      settleReject(new Error(`Receipt URL closed before a response (${safeUrlForError(url)}).`));
+    });
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+    });
+    req.on("information", (info) => {
+      if (info.statusCode === 101) {
+        settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+      }
+    });
+    req.end();
+  });
+}
+async function fetchUrlHop(fetchImpl, url, timeoutMs, external, lookupIps, onResponse) {
+  const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const controller = new AbortController();
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+  if (external !== void 0) {
+    if (external.aborted) {
+      controller.abort();
+    } else {
+      external.addEventListener("abort", onExternalAbort);
+    }
+  }
+  let timer;
+  if (useTimeout) {
+    timer = setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+  }
+  try {
+    const addresses = await assertPublicReceiptUrl(url, lookupIps, controller.signal);
+    const requestInit = {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        Accept: "*/*",
+        "Accept-Encoding": "identity"
+      },
+      signal: controller.signal
+    };
+    const response = fetchImpl === void 0 ? await pinnedHttpFetch(url, addresses, requestInit) : await fetchImpl(url, requestInit);
+    return await onResponse(response);
+  } catch (error2) {
+    if (isAbortError(error2)) {
+      if (external?.aborted) {
+        throw abortError();
+      }
+      throw new Error(`Receipt URL fetch timed out after ${timeoutMs}ms (${safeUrlForError(url)}).`);
+    }
+    throw error2;
+  } finally {
+    if (timer !== void 0) {
+      clearTimeout(timer);
+    }
+    external?.removeEventListener("abort", onExternalAbort);
+  }
+}
+function resolveSniffedType(bytes, declared) {
+  const sniffed = sniffReceiptContentType(bytes);
+  if (sniffed === void 0) {
+    throw receiptTypeError();
+  }
+  if (declared !== void 0 && declared !== sniffed) {
+    throw new Error(
+      `Declared content_type ${declared} does not match sniffed type ${sniffed}. Type is taken from file bytes, not the extension or caller hint.`
+    );
+  }
+  return sniffed;
+}
+function pickReceiptMetadata(expense) {
+  if (expense === null || typeof expense !== "object") {
+    return null;
+  }
+  const receipt = expense.receipt;
+  if (receipt === null || receipt === void 0) {
+    return null;
+  }
+  if (typeof receipt !== "object") {
+    return null;
+  }
+  const rec = receipt;
+  return {
+    url: typeof rec.url === "string" ? rec.url : null,
+    file_name: typeof rec.file_name === "string" ? rec.file_name : null,
+    file_size: typeof rec.file_size === "number" ? rec.file_size : null,
+    content_type: typeof rec.content_type === "string" ? rec.content_type : null
+  };
+}
+async function uploadExpenseReceipt(client, input, io = {}) {
+  throwIfAborted(io.signal);
+  const maxBytes = MAX_RECEIPT_BYTES;
+  let bytes;
+  let filenameHint;
+  if (input.file_path !== void 0 && input.url !== void 0) {
+    throw new Error(
+      "Provide exactly one receipt source: file_path (a local file readable by the harvest-rest process) or url (http/https). Do not pass both."
+    );
+  }
+  if (input.file_path !== void 0) {
+    const readLocal = io.readLocalFile ?? defaultReadLocalFile;
+    bytes = await readLocal(input.file_path, maxBytes);
+    filenameHint = basename(input.file_path);
+  } else if (input.url !== void 0) {
+    const downloaded = await downloadReceiptFromUrl(input.url, {
+      fetchImpl: io.fetchUrl,
+      timeoutMs: io.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      signal: io.signal,
+      maxBytes,
+      lookupIps: io.lookupIps ?? defaultLookupIps
+    });
+    bytes = downloaded.bytes;
+    filenameHint = downloaded.filenameHint;
+  } else {
+    throw new Error(
+      "Provide exactly one receipt source: file_path (a local file readable by the harvest-rest process) or url (http/https)."
+    );
+  }
+  if (bytes.byteLength > maxBytes) {
+    throw receiptTooLargeError(bytes.byteLength, maxBytes);
+  }
+  const type = resolveSniffedType(bytes, input.content_type);
+  const filename = sanitizeReceiptFilename(input.filename ?? filenameHint, type);
+  const form = new FormData();
+  form.append("receipt", new File([bytes], filename, { type }));
+  const expense = await client.request({
+    method: "PATCH",
+    path: `/expenses/${input.expense_id}`,
+    body: form
+  });
+  const receipt = pickReceiptMetadata(expense);
+  if (receipt === null) {
+    throw new Error(
+      "Harvest accepted the receipt upload but the updated expense has no receipt metadata (url, file_name, file_size, content_type)."
+    );
+  }
+  return { expense_id: input.expense_id, receipt };
+}
+async function deleteExpenseReceipt(client, expenseId) {
+  const expense = await client.request({
+    method: "PATCH",
+    path: `/expenses/${expenseId}`,
+    body: { delete_receipt: true }
+  });
+  const receipt = pickReceiptMetadata(expense);
+  if (receipt !== null) {
+    throw new Error("Harvest still returned receipt metadata after delete_receipt=true.");
+  }
+  return { expense_id: expenseId, receipt: null };
+}
+
 // src/tools/user-assignments.ts
 var updateProjectUserAssignmentInputSchema = external_exports.object({
   project_id: external_exports.coerce.number().int().positive(),
@@ -22962,6 +23722,28 @@ function registerHarvestRestTools(server, client) {
       inputSchema: updateProjectUserAssignmentInputSchema
     },
     async (args, extra) => runTool(() => updateProjectUserAssignment(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "upload_expense_receipt",
+    {
+      title: "Upload expense receipt",
+      description: "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+      inputSchema: uploadExpenseReceiptFieldsSchema
+    },
+    async (args, extra) => runTool(
+      () => uploadExpenseReceipt(toolClient(client, extra), uploadExpenseReceiptInputSchema.parse(args), {
+        signal: extra.signal
+      })
+    )
+  );
+  server.registerTool(
+    "delete_expense_receipt",
+    {
+      title: "Delete expense receipt",
+      description: "PATCH /v2/expenses/{EXPENSE_ID} with delete_receipt=true. Removes the attached receipt. Requires confirm=true after explicit user confirmation.",
+      inputSchema: deleteExpenseReceiptInputSchema
+    },
+    async (args, extra) => runTool(() => deleteExpenseReceipt(toolClient(client, extra), args.expense_id))
   );
 }
 

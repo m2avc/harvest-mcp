@@ -78,7 +78,7 @@ Cited from [Overview](https://help.getharvest.com/api-v2/introduction/overview/g
 | Base URL | `https://api.harvestapp.com/v2` | Default `HARVEST_API_BASE` | Remote MCP | P0 | done |
 | Methods | GET, POST, PATCH, DELETE | Same | Opaque tools | P0 | done |
 | GET params | Query string only | `query` → `URLSearchParams` | n/a | P0 | done |
-| POST/PATCH params | JSON body **or** form data; JSON requires `Content-Type: application/json` | JSON + `Content-Type` when body present | n/a | P0 | done |
+| POST/PATCH params | JSON body **or** form data; JSON requires `Content-Type: application/json` | JSON + `Content-Type` when body present; FormData for expense receipt `receipt` (fetch sets multipart boundary) | n/a | P0 | done |
 | `Authorization` | `Bearer $ACCESS_TOKEN` (header preferred; query-string token also documented — **do not use**, URLs get logged) | Header only | Host OAuth | P0 | done |
 | `Harvest-Account-Id` | Required for API v2 (PAT can access multiple accounts) | Required env | OAuth session | P0 | done |
 | `User-Agent` | **Required**: application name **+** link **or** email. Contact is the **integration author**, not the end customer. Missing UA → **400**. | Default `m2avc-harvest-mcp/<semver> (mn@m2avc.com)` — `<semver>` from root `package.json` (Mike-locked). Override `HARVEST_USER_AGENT`. Never derived from end-user Harvest email/company. | Unknown (Harvest-hosted) | P0 | done |
@@ -188,16 +188,16 @@ Official MCP has no estimate tools. harvest-rest covers list/get/create/update/d
 
 ### Expenses
 
-`receipt` on create/update is a **file** and requires `multipart/form-data`. Official MCP `update_expense` does not upload receipts. harvest-rest is JSON-only (`Content-Type: application/json`) and does **not** add a receipt tool in this PR: MCP stdio has no file-upload convention, and multipart would be a new client pattern rather than a small estimate-write gap. `is_locked` / `locked_reason` are computed (invoiced, approved, archived, or related project/person constraints), not write fields. `POST /v2/expenses/{ID}/approve` and `/withdraw` are documented as **beta**.
+`receipt` on create/update is a **file** and requires `multipart/form-data`. Official MCP `create_expense` / `update_expense` do not upload receipts. harvest-rest `upload_expense_receipt` PATCHes multipart `receipt` from a local `file_path` or an http(s) `url` (redirects followed; no Harvest auth forwarded). Type is sniffed from magic bytes (JPEG/PNG/GIF/HEIC/PDF); size cap 8 MB. `delete_expense_receipt` sends JSON `delete_receipt=true` with `confirm=true`. `is_locked` / `locked_reason` are computed (invoiced, approved, archived, or related project/person constraints), not write fields. `POST /v2/expenses/{ID}/approve` and `/withdraw` are documented as **beta**.
 
 | Method | Path | REST | MCP | Priority | Status |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v2/expenses` | — | `list_expenses` | P2 | done (MCP) |
 | GET | `/v2/expenses/{EXPENSE_ID}` | — | `get_expense` | P2 | done (MCP) |
 | POST | `/v2/expenses` (JSON) | — | `create_expense` | P2 | done (MCP; no receipt) |
-| POST | `/v2/expenses` multipart `receipt` | — | — | P2 | todo (needs multipart + file transport) |
+| POST | `/v2/expenses` multipart `receipt` | — | — | P2 | n/a (attach via PATCH `upload_expense_receipt` on an existing expense) |
 | PATCH | `/v2/expenses/{EXPENSE_ID}` (JSON) | — | `update_expense` | P2 | done (MCP; no receipt) |
-| PATCH | `/v2/expenses/{EXPENSE_ID}` multipart `receipt` / `delete_receipt` | — | — | P2 | todo (needs multipart + file transport) |
+| PATCH | `/v2/expenses/{EXPENSE_ID}` multipart `receipt` / `delete_receipt` | `upload_expense_receipt` / `delete_expense_receipt` | — | P2 | done (REST) |
 | DELETE | `/v2/expenses/{EXPENSE_ID}` | — | — | P2 | todo |
 | POST | `/v2/expenses/{ID}/approve` | — | — | P2 | todo (beta) |
 | POST | `/v2/expenses/{ID}/withdraw` | — | — | P2 | todo (beta) |
@@ -370,7 +370,7 @@ Official MCP also has `submit_feedback` (not a v2 REST resource).
 - [x] Estimates list/get
 - [x] Estimate create/update/delete + messages (email/`send` gated; accept/decline/re-open match invoice non-send events)
 - [ ] Estimate item categories CRUD
-- [ ] Expense receipt attach (`multipart/form-data`) + `delete_receipt`
+- [x] Expense receipt attach (`multipart/form-data`) + `delete_receipt`
 - [ ] Expense approve/withdraw (beta)
 - [ ] Project `starts_on`/`ends_on` (and other official-MCP project field gaps: milestones, tags) if `update_project` does not pass them through
 - [ ] PTO (assignments, allocations, calendars, balances, types, requests, schedules)

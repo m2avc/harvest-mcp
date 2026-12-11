@@ -57,6 +57,17 @@ describe("harvest-rest MCP server", () => {
       assert.equal(paymentTool?.inputSchema?.type, "object");
       assert.ok(paymentTool?.inputSchema?.properties && "amount" in paymentTool.inputSchema.properties);
       assert.ok(paymentTool?.inputSchema?.properties && "invoice_id" in paymentTool.inputSchema.properties);
+
+      const uploadTool = listed.tools.find((tool) => tool.name === "upload_expense_receipt");
+      assert.equal(uploadTool?.inputSchema?.type, "object");
+      assert.ok(uploadTool?.inputSchema?.properties && "expense_id" in uploadTool.inputSchema.properties);
+      assert.ok(uploadTool?.inputSchema?.properties && "file_path" in uploadTool.inputSchema.properties);
+      assert.ok(uploadTool?.inputSchema?.properties && "url" in uploadTool.inputSchema.properties);
+      assert.ok(uploadTool?.inputSchema?.properties && "filename" in uploadTool.inputSchema.properties);
+      assert.ok(uploadTool?.inputSchema?.properties && "content_type" in uploadTool.inputSchema.properties);
+
+      const deleteReceiptTool = listed.tools.find((tool) => tool.name === "delete_expense_receipt");
+      assert.ok(deleteReceiptTool?.inputSchema?.properties && "confirm" in deleteReceiptTool.inputSchema.properties);
     } finally {
       await mcpClient.close();
       await server.close();
@@ -89,6 +100,40 @@ describe("harvest-rest MCP server", () => {
       assert.equal(blockedSend.isError, true);
       const blockedText = JSON.stringify(blockedSend.content);
       assert.match(blockedText, /DANGEROUS_SEND/);
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
+  });
+
+  it("rejects delete_expense_receipt without confirm=true", async () => {
+    const { mcpClient, server } = await connectHarvestRest(recordingFetch([]));
+    try {
+      const blocked = await mcpClient.callTool({
+        name: "delete_expense_receipt",
+        arguments: { expense_id: 10 },
+      });
+      assert.equal(blocked.isError, true);
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
+  });
+
+  it("rejects upload_expense_receipt when both file_path and url are set", async () => {
+    const recorded: Array<{ url: string; bodyJson: unknown }> = [];
+    const { mcpClient, server } = await connectHarvestRest(recordingFetch(recorded));
+    try {
+      const blocked = await mcpClient.callTool({
+        name: "upload_expense_receipt",
+        arguments: {
+          expense_id: 10,
+          file_path: "/tmp/a.jpg",
+          url: "https://example.com/a.jpg",
+        },
+      });
+      assert.equal(blocked.isError, true);
+      assert.equal(recorded.length, 0);
     } finally {
       await mcpClient.close();
       await server.close();

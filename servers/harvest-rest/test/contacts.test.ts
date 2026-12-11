@@ -47,6 +47,8 @@ describe("REST tool catalog", () => {
       "create_estimate_message",
       "delete_estimate_message",
       "update_project_user_assignment",
+      "upload_expense_receipt",
+      "delete_expense_receipt",
     ]);
   });
 });
