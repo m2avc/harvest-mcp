@@ -1,6 +1,6 @@
 {
   "name": "@m2avc/harvest-rest-mcp",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "Custom stdio MCP server for Harvest API v2 invoice and estimate update/delete, messages, payments, user billable/cost rates, invoice item categories, project assignment rates, and expense receipt upload. Single REST entrypoint.",
   "type": "module",

@@ -444,7 +444,7 @@ export function registerHarvestRestTools(server: McpServer, client: HarvestClien
     {
       title: "Upload expense receipt",
       description:
-        "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
+        "PATCH /v2/expenses/{EXPENSE_ID} as multipart/form-data with a `receipt` file. Official create_expense / update_expense do not attach receipts. Provide exactly one source: file_path (local file readable by this process) or url (http/https; redirects are followed; no Harvest auth headers are forwarded; loopback/private/link-local destinations are rejected; each hop connects only to the address validated for that host; undici 6.29.2 forbidden ports are blocked; HTTP_PROXY/HTTPS_PROXY/NO_PROXY are honored while still pinning the validated destination IP). Optional filename and content_type. Type is sniffed from magic bytes (image/jpeg, image/png, image/gif, image/heic, application/pdf); the extension is not trusted. Max 8 MB. Returns the updated expense receipt metadata (url, file_name, file_size, content_type).",
       inputSchema: uploadExpenseReceiptFieldsSchema,
     },
     async (args, extra) =>

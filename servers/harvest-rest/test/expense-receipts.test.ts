@@ -1,21 +1,26 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import dns from "node:dns";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import net, { type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import tls from "node:tls";
 import { gzipSync } from "node:zlib";
 
 import {
+  assertAllowedReceiptPort,
   deleteExpenseReceipt,
   deleteExpenseReceiptInputSchema,
   filenameFromContentDisposition,
+  isForbiddenReceiptPort,
   MAX_RECEIPT_BYTES,
   pickReceiptMetadata,
   pinnedHttpFetch,
   sanitizeReceiptFilename,
+  selectReceiptProxy,
   sniffReceiptContentType,
   uploadExpenseReceipt,
   uploadExpenseReceiptInputSchema,
@@ -71,6 +76,152 @@ function requestUrl(input: Parameters<typeof fetch>[0]): string {
     return input.toString();
   }
   return input.url;
+}
+
+const noProxyEnv: NodeJS.ProcessEnv = {};
+
+function pinnedLoopbackFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+  return pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}, noProxyEnv);
+}
+
+function parseConnectDestination(args: unknown[]): { host: string | undefined; port: number | undefined } {
+  const first = args[0];
+  if (typeof first === "number") {
+    const second = args[1];
+    return { port: first, host: typeof second === "string" ? second : "localhost" };
+  }
+  if (typeof first === "object" && first !== null) {
+    const opts = first as { host?: string; hostname?: string; port?: number; path?: string };
+    if (typeof opts.path === "string" && opts.path.length > 0 && opts.port === undefined) {
+      return { host: opts.path, port: undefined };
+    }
+    const port = typeof opts.port === "number" ? opts.port : Number(opts.port);
+    return { host: opts.host ?? opts.hostname, port: Number.isFinite(port) ? port : undefined };
+  }
+  return { host: undefined, port: undefined };
+}
+
+function isLoopbackConnectHost(host: string | undefined): boolean {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+async function withInterceptedTcpConnect<T>(
+  run: (attempts: Array<{ host: string | undefined; port: number | undefined }>) => Promise<T>,
+  options?: { allowLoopback?: boolean },
+): Promise<T> {
+  const originalConnect = net.Socket.prototype.connect;
+  const attempts: Array<{ host: string | undefined; port: number | undefined }> = [];
+  net.Socket.prototype.connect = function connectForTest(
+    this: Socket,
+    ...args: unknown[]
+  ): Socket {
+    const connectArgs = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+    const dest = parseConnectDestination(connectArgs);
+    if (options?.allowLoopback === true && isLoopbackConnectHost(dest.host)) {
+      return originalConnect.apply(this, args as never);
+    }
+    const first = connectArgs[0];
+    const lookup =
+      typeof first === "object" && first !== null
+        ? (first as { lookup?: typeof dns.lookup }).lookup
+        : undefined;
+    const refuse = (host: string | undefined, port: number | undefined): void => {
+      attempts.push({ host, port });
+      const err = Object.assign(new Error(`connect ECONNREFUSED ${host}:${port}`), {
+        code: "ECONNREFUSED",
+      });
+      process.nextTick(() => {
+        this.destroy(err);
+      });
+    };
+    if (typeof lookup === "function") {
+      lookup(dest.host ?? "", { all: true, verbatim: true }, (error, result) => {
+        if (error) {
+          process.nextTick(() => {
+            this.destroy(error);
+          });
+          return;
+        }
+        const addresses = result as dns.LookupAddress[];
+        refuse(addresses[0]?.address, dest.port);
+      });
+      return this;
+    }
+    refuse(dest.host, dest.port);
+    return this;
+  } as typeof net.Socket.prototype.connect;
+  try {
+    return await run(attempts);
+  } finally {
+    net.Socket.prototype.connect = originalConnect;
+  }
+}
+
+async function mintSelfSignedCert(commonName: string): Promise<{ cert: string; key: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "receipt-tls-"));
+  const keyPath = join(dir, "key.pem");
+  const certPath = join(dir, "cert.pem");
+  try {
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        keyPath,
+        "-out",
+        certPath,
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        `/CN=${commonName}`,
+        "-addext",
+        `subjectAltName=DNS:${commonName}`,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    return {
+      cert: await readFile(certPath, "utf8"),
+      key: await readFile(keyPath, "utf8"),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function parseOriginHttpHead(buf: Buffer): { url: string | undefined; host: string | undefined } | undefined {
+  const headerEnd = buf.indexOf("\r\n\r\n");
+  if (headerEnd === -1) {
+    return undefined;
+  }
+  const lines = buf.subarray(0, headerEnd).toString("utf8").split("\r\n");
+  const requestLine = lines[0] ?? "";
+  return {
+    url: requestLine.split(" ")[1],
+    host: lines.find((line) => line.toLowerCase().startsWith("host:"))?.slice(5).trim(),
+  };
+}
+
+function writeJpegReceipt(socket: { write: (chunk: string | Buffer) => unknown; end: () => void }): void {
+  const body = Buffer.from(JPEG);
+  socket.write(`HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${body.byteLength}\r\n\r\n`);
+  socket.write(body);
+  socket.end();
+}
+
+async function closeHttpServer(server: http.Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
 }
 
 describe("receipt magic-byte sniff", () => {
@@ -344,18 +495,8 @@ describe("upload_expense_receipt", () => {
     assert.equal(requests.length, 0);
   });
 
-  it("does not connect to a private IP when DNS rebinds after a public validation lookup", async () => {
+  it("pins the first validated address without dialing it or looking up again", async () => {
     const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
-    let hits = 0;
-    const server = http.createServer((_req, res) => {
-      hits += 1;
-      res.writeHead(200, { "Content-Type": "image/jpeg" });
-      res.end(Buffer.from(JPEG));
-    });
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", () => resolve());
-    });
-    const { port } = server.address() as AddressInfo;
     const originalLookup = dns.lookup;
     let lookups = 0;
     dns.lookup = ((hostname, options, callback) => {
@@ -376,22 +517,90 @@ describe("upload_expense_receipt", () => {
       (cb as (error: NodeJS.ErrnoException | null, address: string, family: number) => void)(null, address, 4);
     }) as typeof dns.lookup;
     try {
+      await withInterceptedTcpConnect(async (attempts) => {
+        await assert.rejects(
+          () =>
+            uploadExpenseReceipt(
+              client,
+              uploadExpenseReceiptInputSchema.parse({
+                expense_id: 1,
+                url: "http://rebinder.example/receipt.jpg",
+              }),
+              { timeoutMs: 250, proxyEnv: noProxyEnv },
+            ),
+          /ECONNREFUSED/,
+        );
+        assert.equal(lookups, 1);
+        assert.equal(attempts.length, 1);
+        assert.equal(attempts[0]?.host, "203.0.113.10");
+        assert.equal(attempts[0]?.port, 80);
+        assert.equal(
+          attempts.some((attempt) => attempt.host === "127.0.0.1"),
+          false,
+        );
+      });
+      assert.equal(requests.length, 0);
+    } finally {
+      dns.lookup = originalLookup;
+    }
+  });
+
+  it("reports a timeout when the body stalls after headers, not aborted", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let sawBodyChunk = false;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "image/jpeg" });
+      res.write(Buffer.from(JPEG.slice(0, 8)));
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+    const fetchUrl: typeof fetch = async (input, init) => {
+      const response = await pinnedLoopbackFetch(input, init);
+      if (response.body === null) {
+        return response;
+      }
+      const reader = response.body.getReader();
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          sawBodyChunk = true;
+          controller.enqueue(value);
+        },
+      });
+      return new Response(stream, { status: response.status, statusText: response.statusText, headers: response.headers });
+    };
+    try {
       await assert.rejects(
         () =>
           uploadExpenseReceipt(
             client,
             uploadExpenseReceiptInputSchema.parse({
               expense_id: 1,
-              url: `http://rebinder.example:${port}/receipt.jpg`,
+              url: `http://cdn.example:${port}/stall.jpg`,
             }),
-            { timeoutMs: 250 },
+            {
+              lookupIps: publicLookup,
+              timeoutMs: 80,
+              proxyEnv: noProxyEnv,
+              fetchUrl,
+            },
           ),
-        /timed out|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|ETIMEDOUT/,
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /timed out after 80ms/);
+          assert.equal(/aborted/i.test(error.message), false);
+          return true;
+        },
       );
-      assert.equal(hits, 0);
+      assert.equal(sawBodyChunk, true);
       assert.equal(requests.length, 0);
     } finally {
-      dns.lookup = originalLookup;
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) {
@@ -402,6 +611,340 @@ describe("upload_expense_receipt", () => {
         });
       });
     }
+  });
+
+  it("rejects Node fetch-forbidden destination ports before connecting", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    await withInterceptedTcpConnect(async (attempts) => {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: "https://cdn.example:22/receipt.jpg",
+            }),
+            { lookupIps: publicLookup, timeoutMs: 250, proxyEnv: noProxyEnv },
+          ),
+        /port is not allowed \(22\)/,
+      );
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: "https://cdn.example:25/receipt.jpg",
+            }),
+            { lookupIps: publicLookup, timeoutMs: 250, proxyEnv: noProxyEnv },
+          ),
+        /port is not allowed \(25\)/,
+      );
+      assert.equal(attempts.length, 0);
+    });
+    assert.equal(requests.length, 0);
+  });
+
+  it("rejects a redirect to a forbidden destination port without connecting", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const fetched: string[] = [];
+    const fetchUrl: typeof fetch = async (input) => {
+      const url = requestUrl(input);
+      fetched.push(url);
+      if (url === "https://cdn.example/go") {
+        return new Response(null, { status: 302, headers: { Location: "https://cdn.example:22/secret.jpg" } });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    };
+    await assert.rejects(
+      () =>
+        uploadExpenseReceipt(
+          client,
+          uploadExpenseReceiptInputSchema.parse({ expense_id: 1, url: "https://cdn.example/go" }),
+          { fetchUrl, lookupIps: publicLookup, proxyEnv: noProxyEnv },
+        ),
+      /port is not allowed \(22\)/,
+    );
+    assert.deepEqual(fetched, ["https://cdn.example/go"]);
+    assert.equal(requests.length, 0);
+  });
+
+  it("downloads through HTTP_PROXY using the pinned destination IP", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const connects: string[] = [];
+    const tunneledGets: Array<{ url: string | undefined; host: string | undefined }> = [];
+    let nonConnectHits = 0;
+    const proxy = http.createServer((_req, res) => {
+      nonConnectHits += 1;
+      res.writeHead(500);
+      res.end();
+    });
+    proxy.on("connect", (req, clientSocket) => {
+      connects.push(req.url ?? "");
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      let buf = Buffer.alloc(0);
+      clientSocket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const headerEnd = buf.indexOf("\r\n\r\n");
+        if (headerEnd === -1) {
+          return;
+        }
+        const head = buf.subarray(0, headerEnd).toString("utf8");
+        const lines = head.split("\r\n");
+        const requestLine = lines[0] ?? "";
+        const path = requestLine.split(" ")[1];
+        const host = lines.find((line) => line.toLowerCase().startsWith("host:"))?.slice(5).trim();
+        tunneledGets.push({ url: path, host });
+        const body = Buffer.from(JPEG);
+        clientSocket.write(
+          `HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${body.byteLength}\r\n\r\n`,
+        );
+        clientSocket.write(body);
+        clientSocket.end();
+      });
+    });
+    await new Promise<void>((resolve) => {
+      proxy.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = proxy.address() as AddressInfo;
+    try {
+      const result = await uploadExpenseReceipt(
+        client,
+        uploadExpenseReceiptInputSchema.parse({
+          expense_id: 15296442,
+          url: "http://cdn.example/receipt.jpg",
+        }),
+        {
+          lookupIps: publicLookup,
+          proxyEnv: { HTTP_PROXY: `http://127.0.0.1:${port}` },
+        },
+      );
+      assert.equal(result.expense_id, 15296442);
+      assert.deepEqual(connects, ["203.0.113.10:80"]);
+      assert.equal(tunneledGets.length, 1);
+      assert.equal(tunneledGets[0]?.url, "/receipt.jpg");
+      assert.equal(tunneledGets[0]?.host, "cdn.example");
+      assert.equal(nonConnectHits, 0);
+      assert.equal(requests.length, 1);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        proxy.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("reuses the CONNECT TLS tunnel for the origin GET and does not open a second destination connection", { timeout: 3000 }, async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const { cert, key } = await mintSelfSignedCert("cdn.example");
+    const connects: string[] = [];
+    const tunneledGets: Array<{ url: string | undefined; host: string | undefined }> = [];
+    const proxy = http.createServer((_req, res) => {
+      res.writeHead(500);
+      res.end();
+    });
+    const tlsServer = tls.createServer({ cert, key, ALPNProtocols: ["http/1.1"] }, (cleartext) => {
+      let buf = Buffer.alloc(0);
+      cleartext.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const head = parseOriginHttpHead(buf);
+        if (head === undefined) {
+          return;
+        }
+        tunneledGets.push(head);
+        writeJpegReceipt(cleartext);
+      });
+    });
+    proxy.on("connect", (req, clientSocket) => {
+      connects.push(req.url ?? "");
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      tlsServer.emit("connection", clientSocket);
+    });
+    await new Promise<void>((resolve) => {
+      proxy.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = proxy.address() as AddressInfo;
+    const proxyEnv = { HTTPS_PROXY: `http://127.0.0.1:${port}` };
+    try {
+      const originAttempts = await withInterceptedTcpConnect(
+        async (attempts) => {
+          const result = await uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 15296442,
+              url: "https://cdn.example/receipt.jpg",
+            }),
+            {
+              lookupIps: publicLookup,
+              proxyEnv,
+              fetchUrl: (input, init) =>
+                pinnedHttpFetch(
+                  new URL(requestUrl(input)),
+                  ["203.0.113.10"],
+                  init ?? {},
+                  proxyEnv,
+                  { ca: cert },
+                ),
+            },
+          );
+          assert.equal(result.expense_id, 15296442);
+          return attempts;
+        },
+        { allowLoopback: true },
+      );
+      assert.deepEqual(connects, ["203.0.113.10:443"]);
+      assert.equal(tunneledGets.length, 1);
+      assert.equal(tunneledGets[0]?.url, "/receipt.jpg");
+      assert.equal(tunneledGets[0]?.host, "cdn.example");
+      assert.equal(originAttempts.length, 0);
+      assert.equal(requests.length, 1);
+    } finally {
+      tlsServer.close();
+      proxy.closeAllConnections();
+      await closeHttpServer(proxy);
+    }
+  });
+
+  it("CONNECT-tunnels HTTPS URL uploads through HTTP_PROXY to the pinned IP", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    const connects: string[] = [];
+    const proxy = http.createServer((_req, res) => {
+      res.writeHead(500);
+      res.end();
+    });
+    proxy.on("connect", (req, socket) => {
+      connects.push(req.url ?? "");
+      socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      socket.end();
+    });
+    await new Promise<void>((resolve) => {
+      proxy.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = proxy.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: "https://cdn.example/receipt.jpg",
+            }),
+            {
+              lookupIps: publicLookup,
+              timeoutMs: 500,
+              proxyEnv: { HTTPS_PROXY: `http://127.0.0.1:${port}` },
+            },
+          ),
+        /proxy CONNECT failed with HTTP 502/,
+      );
+      assert.deepEqual(connects, ["203.0.113.10:443"]);
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        proxy.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("NO_PROXY bypasses the proxy and still pins the validated address", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    await withInterceptedTcpConnect(async (attempts) => {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: "http://cdn.example/receipt.jpg",
+            }),
+            {
+              lookupIps: publicLookup,
+              timeoutMs: 250,
+              proxyEnv: { HTTP_PROXY: "http://127.0.0.1:9", NO_PROXY: "cdn.example" },
+            },
+          ),
+        /ECONNREFUSED/,
+      );
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0]?.host, "203.0.113.10");
+      assert.equal(attempts[0]?.port, 80);
+    });
+    assert.equal(requests.length, 0);
+  });
+
+  it("still rejects a private destination when HTTP_PROXY is set", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    let proxyHits = 0;
+    const proxy = http.createServer((_req, res) => {
+      proxyHits += 1;
+      res.writeHead(200);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      proxy.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = proxy.address() as AddressInfo;
+    try {
+      await assert.rejects(
+        () =>
+          uploadExpenseReceipt(
+            client,
+            uploadExpenseReceiptInputSchema.parse({
+              expense_id: 1,
+              url: "http://intranet.example/receipt.jpg",
+            }),
+            {
+              lookupIps: async () => ["10.0.0.5"],
+              proxyEnv: { HTTP_PROXY: `http://127.0.0.1:${port}` },
+            },
+          ),
+        /not allowed/,
+      );
+      assert.equal(proxyHits, 0);
+      assert.equal(requests.length, 0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        proxy.close((error) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve();
+        });
+      });
+    }
+  });
+
+  it("rejects SOCKS proxies instead of falling back to unpinned fetch", async () => {
+    const { client, requests } = createMockClient({ responseBody: RECEIPT_RESPONSE });
+    await assert.rejects(
+      () =>
+        uploadExpenseReceipt(
+          client,
+          uploadExpenseReceiptInputSchema.parse({
+            expense_id: 1,
+            url: "https://cdn.example/receipt.jpg",
+          }),
+          {
+            lookupIps: publicLookup,
+            proxyEnv: { HTTPS_PROXY: "socks5://127.0.0.1:1080" },
+          },
+        ),
+      /SOCKS proxies are not supported/,
+    );
+    assert.equal(requests.length, 0);
   });
 
   it("times out a hung DNS lookup using the same deadline as fetch", async () => {
@@ -450,7 +993,7 @@ describe("upload_expense_receipt", () => {
             }),
             {
               lookupIps: publicLookup,
-              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+              fetchUrl: pinnedLoopbackFetch,
             },
           ),
         /JPEG, PNG, GIF, HEIC, or PDF|HTTP 204/,
@@ -491,7 +1034,7 @@ describe("upload_expense_receipt", () => {
             {
               lookupIps: publicLookup,
               timeoutMs: 500,
-              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+              fetchUrl: pinnedLoopbackFetch,
             },
           ),
         /closed before a response|ECONNRESET|socket hang up/,
@@ -530,7 +1073,7 @@ describe("upload_expense_receipt", () => {
         }),
         {
           lookupIps: publicLookup,
-          fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+          fetchUrl: pinnedLoopbackFetch,
         },
       );
       assert.equal(result.expense_id, 15296442);
@@ -575,7 +1118,7 @@ describe("upload_expense_receipt", () => {
             {
               lookupIps: publicLookup,
               timeoutMs: 1500,
-              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+              fetchUrl: pinnedLoopbackFetch,
             },
           ),
         (error) => error instanceof Error,
@@ -622,7 +1165,7 @@ describe("upload_expense_receipt", () => {
             {
               lookupIps: publicLookup,
               timeoutMs: 1500,
-              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+              fetchUrl: pinnedLoopbackFetch,
             },
           ),
         /unexpected end|Z_BUF_ERROR|ECONNRESET|aborted|premature|socket hang up|closed/i,
@@ -675,7 +1218,7 @@ describe("upload_expense_receipt", () => {
             }),
             {
               lookupIps: publicLookup,
-              fetchUrl: (input, init) => pinnedHttpFetch(new URL(requestUrl(input)), ["127.0.0.1"], init ?? {}),
+              fetchUrl: pinnedLoopbackFetch,
             },
           ),
         /8 MB/,
@@ -737,6 +1280,80 @@ describe("delete_expense_receipt", () => {
     assert.equal(requests[0]?.url, "https://api.harvestapp.com/v2/expenses/15296442");
     assert.equal(requests[0]?.headers["content-type"], "application/json");
     assert.deepEqual(requests[0]?.bodyJson, { delete_receipt: true });
+  });
+});
+
+describe("receipt URL proxy and port policy", () => {
+  it("matches Node fetch forbidden ports and keeps 80/443/8080 available", () => {
+    assert.equal(isForbiddenReceiptPort(22), true);
+    assert.equal(isForbiddenReceiptPort(25), true);
+    assert.equal(isForbiddenReceiptPort(465), true);
+    assert.equal(isForbiddenReceiptPort(80), false);
+    assert.equal(isForbiddenReceiptPort(443), false);
+    assert.equal(isForbiddenReceiptPort(8080), false);
+    assert.doesNotThrow(() => assertAllowedReceiptPort(new URL("https://cdn.example/receipt.jpg")));
+    assert.throws(() => assertAllowedReceiptPort(new URL("https://cdn.example:22/receipt.jpg")), /port is not allowed \(22\)/);
+  });
+
+  it("selects HTTP(S)_PROXY and honors NO_PROXY the way Node fetch does", () => {
+    assert.equal(
+      selectReceiptProxy(new URL("https://cdn.example/a"), {})?.href,
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://cdn.example/a"), { HTTP_PROXY: "http://127.0.0.1:8080" })?.href,
+      "http://127.0.0.1:8080/",
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("https://cdn.example/a"), { HTTP_PROXY: "http://127.0.0.1:8080" })?.href,
+      "http://127.0.0.1:8080/",
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("https://cdn.example/a"), {
+        HTTPS_PROXY: "http://127.0.0.1:8443",
+        HTTP_PROXY: "http://127.0.0.1:8080",
+      })?.href,
+      "http://127.0.0.1:8443/",
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("https://cdn.example/a"), {
+        HTTP_PROXY: "http://127.0.0.1:8080",
+        NO_PROXY: "cdn.example",
+      }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("https://cdn.example/a"), { NO_PROXY: "*", HTTP_PROXY: "http://127.0.0.1:8080" }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://cdn.example/a"), {
+        HTTP_PROXY: "http://127.0.0.1:8080",
+        REQUEST_METHOD: "GET",
+      }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://cdn.example/a"), {
+        http_proxy: "",
+        HTTP_PROXY: "http://127.0.0.1:8080",
+      }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://[2001:db8::1]:8080/a"), {
+        HTTP_PROXY: "http://127.0.0.1:8080",
+        NO_PROXY: "[2001:db8::1]:8080",
+      }),
+      undefined,
+    );
+    assert.equal(
+      selectReceiptProxy(new URL("http://[2001:db8::1]/a"), {
+        HTTP_PROXY: "http://127.0.0.1:8080",
+        NO_PROXY: "[2001:db8::1]:8080",
+      })?.href,
+      "http://127.0.0.1:8080/",
+    );
   });
 });
 

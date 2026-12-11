@@ -2,9 +2,10 @@ import dns, { type LookupAddress } from "node:dns";
 import { readFile, stat } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
-import { BlockList, isIP } from "node:net";
+import net, { BlockList, isIP } from "node:net";
 import { basename } from "node:path";
 import { pipeline, Readable, type Transform } from "node:stream";
+import tls from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 import { z } from "zod";
@@ -98,6 +99,8 @@ export type UploadReceiptIo = {
   lookupIps?: LookupIps;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** HTTP_PROXY / HTTPS_PROXY / NO_PROXY source. Defaults to process.env. */
+  proxyEnv?: NodeJS.ProcessEnv;
 };
 
 const BLOCKED_DESTINATIONS = new BlockList();
@@ -164,6 +167,183 @@ export function isBlockedReceiptHostname(hostname: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Forbidden ports from undici 6.29.2 (Node 22.24 snapshot). Not every Node 22
+ * patch matches this list (e.g. 4190). 80 and 443 are not in this list.
+ */
+const FETCH_FORBIDDEN_RECEIPT_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103,
+  104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513,
+  514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720,
+  1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+export function receiptDestinationPort(url: URL): number {
+  if (url.port.length > 0) {
+    return Number(url.port);
+  }
+  return url.protocol === "https:" ? 443 : 80;
+}
+
+export function isForbiddenReceiptPort(port: number): boolean {
+  return FETCH_FORBIDDEN_RECEIPT_PORTS.has(port);
+}
+
+export function assertAllowedReceiptPort(url: URL): void {
+  const port = receiptDestinationPort(url);
+  if (isForbiddenReceiptPort(port)) {
+    throw new Error(
+      `Receipt URL port is not allowed (${port}). Destination ports follow the undici 6.29.2 forbidden-port snapshot; http(s) 80/443 remain available.`,
+    );
+  }
+}
+
+function envProxyRaw(env: NodeJS.ProcessEnv, name: "http_proxy" | "https_proxy" | "no_proxy"): string | undefined {
+  const upper = name.toUpperCase();
+  const pick = Object.hasOwn(env, name) ? env[name] : env[upper];
+  if (pick === undefined || pick.trim().length === 0) {
+    return undefined;
+  }
+  return pick.trim();
+}
+
+function noProxyHostKey(hostname: string): string {
+  const stripped = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return isIP(stripped) === 6 ? `[${stripped}]` : stripped;
+}
+
+export function shouldBypassReceiptProxy(url: URL, noProxy: string): boolean {
+  const trimmed = noProxy.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (trimmed === "*") {
+    return true;
+  }
+  const hostname = noProxyHostKey(url.hostname);
+  const port = receiptDestinationPort(url);
+  for (const part of trimmed.split(/[,\s]+/)) {
+    if (part.length === 0) {
+      continue;
+    }
+    const matched = /^(.+):(\d+)$/.exec(part);
+    const entryHost = noProxyHostKey(matched ? matched[1]! : part);
+    const entryPort = matched ? Number.parseInt(matched[2]!, 10) : 0;
+    if (entryPort !== 0 && entryPort !== port) {
+      continue;
+    }
+    if (!/^[.*]/.test(entryHost)) {
+      if (hostname === entryHost) {
+        return true;
+      }
+    } else if (hostname.endsWith(entryHost.replace(/^\*/, ""))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve HTTP(S)_PROXY / NO_PROXY (lowercase key wins, including an explicit
+ * empty value). `REQUEST_METHOD` ignores HTTP_PROXY (httpoxy). SOCKS is rejected.
+ */
+export function selectReceiptProxy(url: URL, env: NodeJS.ProcessEnv = process.env): URL | undefined {
+  const noProxy = envProxyRaw(env, "no_proxy") ?? "";
+  if (shouldBypassReceiptProxy(url, noProxy)) {
+    return undefined;
+  }
+  const httpsRaw = envProxyRaw(env, "https_proxy");
+  let httpRaw = envProxyRaw(env, "http_proxy");
+  if (env.REQUEST_METHOD !== undefined && env.REQUEST_METHOD.length > 0) {
+    httpRaw = undefined;
+  }
+  const raw = url.protocol === "https:" ? (httpsRaw ?? httpRaw) : httpRaw;
+  if (raw === undefined) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.includes("://") ? raw : `http://${raw}`);
+  } catch {
+    throw new Error("Receipt URL proxy is not a valid URL (HTTP_PROXY / HTTPS_PROXY).");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Receipt URL proxy must be http or https (${parsed.protocol}). SOCKS proxies are not supported; URL receipt uploads need an HTTP(S) proxy or direct egress.`,
+    );
+  }
+  if (parsed.hostname.length === 0) {
+    throw new Error("Receipt URL proxy must include a hostname.");
+  }
+  return parsed;
+}
+
+function bracketAddress(address: string): string {
+  return isIP(address) === 6 ? `[${address}]` : address;
+}
+
+function hostHeaderFor(hostname: string, port: number, isHttps: boolean): string {
+  const host = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  const isDefault = isHttps ? port === 443 : port === 80;
+  return isDefault ? host : `${host}:${port}`;
+}
+
+function proxyAuthorizationHeader(proxy: URL): string | undefined {
+  if (proxy.username.length === 0 && proxy.password.length === 0) {
+    return undefined;
+  }
+  const token = Buffer.from(
+    `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
+    "utf8",
+  ).toString("base64");
+  return `Basic ${token}`;
+}
+
+function proxyConnect(proxy: URL, connectTarget: string, signal?: AbortSignal): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const proxyIsHttps = proxy.protocol === "https:";
+    const proxyPort = proxy.port.length > 0 ? Number(proxy.port) : proxyIsHttps ? 443 : 80;
+    const headers: http.OutgoingHttpHeaders = { Host: connectTarget };
+    const auth = proxyAuthorizationHeader(proxy);
+    if (auth !== undefined) {
+      headers["Proxy-Authorization"] = auth;
+    }
+    const transport = proxyIsHttps ? https : http;
+    const proxyHostname = proxy.hostname.replace(/^\[|\]$/g, "");
+    const options: https.RequestOptions = {
+      method: "CONNECT",
+      hostname: proxyHostname,
+      port: proxyPort,
+      path: connectTarget,
+      headers,
+      agent: false,
+      signal,
+    };
+    if (proxyIsHttps && isIP(proxyHostname) === 0) {
+      options.servername = proxyHostname;
+    }
+    const req = transport.request(options);
+    const fail = (error: unknown): void => {
+      req.destroy();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    req.on("connect", (res, socket) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        socket.destroy();
+        fail(new Error(`Receipt URL proxy CONNECT failed with HTTP ${res.statusCode ?? 0}.`));
+        return;
+      }
+      resolve(socket);
+    });
+    req.on("response", (res) => {
+      res.resume();
+      fail(new Error(`Receipt URL proxy rejected CONNECT with HTTP ${res.statusCode ?? 0}.`));
+    });
+    req.on("error", fail);
+    req.end();
+  });
 }
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -527,6 +707,7 @@ async function downloadReceiptFromUrl(
     signal?: AbortSignal;
     maxBytes: number;
     lookupIps: LookupIps;
+    proxyEnv: NodeJS.ProcessEnv;
   },
 ): Promise<DownloadedReceipt> {
   throwIfAborted(options.signal);
@@ -541,6 +722,7 @@ async function downloadReceiptFromUrl(
       options.timeoutMs,
       options.signal,
       options.lookupIps,
+      options.proxyEnv,
       async (res) => {
         if (isRedirectStatus(res.status)) {
           const location = res.headers.get("location");
@@ -678,34 +860,96 @@ function decodeHttpBody(res: http.IncomingMessage, headers: Headers): Readable {
   return decoder;
 }
 
+function attachPinnedRequestGuards(
+  req: http.ClientRequest,
+  url: URL,
+  settleReject: (error: unknown) => void,
+): void {
+  req.on("error", settleReject);
+  req.on("close", () => {
+    settleReject(new Error(`Receipt URL closed before a response (${safeUrlForError(url)}).`));
+  });
+  req.on("upgrade", (_res, socket) => {
+    socket.destroy();
+    settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+  });
+  req.on("information", (info) => {
+    if (info.statusCode === 101) {
+      settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
+    }
+  });
+}
+
+function handlePinnedIncoming(
+  res: http.IncomingMessage,
+  method: string,
+  settleResolve: (response: Response) => void,
+  settleReject: (error: unknown) => void,
+): void {
+  try {
+    const status = res.statusCode ?? 0;
+    const responseHeaders = incomingToFetchHeaders(res.headers);
+    if (method === "HEAD" || httpStatusMustHaveNullBody(status)) {
+      res.resume();
+      settleResolve(
+        new Response(null, {
+          status,
+          statusText: res.statusMessage ?? "",
+          headers: responseHeaders,
+        }),
+      );
+      return;
+    }
+    const decoded = decodeHttpBody(res, responseHeaders);
+    const body = Readable.toWeb(decoded) as ReadableStream<Uint8Array>;
+    settleResolve(
+      new Response(body, {
+        status,
+        statusText: res.statusMessage ?? "",
+        headers: responseHeaders,
+      }),
+    );
+  } catch (error) {
+    res.destroy();
+    settleReject(error);
+  }
+}
+
 /**
  * Connect only to `addresses` already checked by `assertPublicReceiptUrl`.
  * Host and TLS SNI stay on the original hostname so certificates still verify.
+ *
+ * When HTTP_PROXY / HTTPS_PROXY applies (and NO_PROXY does not), the TCP
+ * connection is to the proxy. DNS pinning is preserved by CONNECT to the first
+ * validated destination IP, then an origin-form request with the original Host
+ * (HTTPS wraps that tunnel in TLS). Native fetch is never used as an unpinned
+ * fallback. The proxy host itself is operator-configured and is not SSRF-checked.
  */
-export function pinnedHttpFetch(url: URL, addresses: string[], init: RequestInit): Promise<Response> {
-  const transport = url.protocol === "https:" ? https : http;
+export function pinnedHttpFetch(
+  url: URL,
+  addresses: string[],
+  init: RequestInit,
+  proxyEnv: NodeJS.ProcessEnv = process.env,
+  originTls?: Pick<tls.ConnectionOptions, "ca">,
+): Promise<Response> {
+  assertAllowedReceiptPort(url);
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   const method = init.method ?? "GET";
+  const destPort = receiptDestinationPort(url);
+  const pinnedIp = addresses[0]!;
+  const signal = init.signal ?? undefined;
   const headers: http.OutgoingHttpHeaders = { Accept: "*/*", "Accept-Encoding": "identity" };
   if (init.headers !== undefined) {
     new Headers(init.headers).forEach((value, key) => {
       headers[key] = value;
     });
   }
-  const options: https.RequestOptions = {
-    method,
-    agent: false,
-    lookup: pinnedDnsLookup(addresses),
-    signal: init.signal ?? undefined,
-    headers,
-  };
-  if (isIP(hostname) === 0) {
-    options.servername = hostname;
-  }
+  const proxy = selectReceiptProxy(url, proxyEnv);
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let req: http.ClientRequest;
+    let req: http.ClientRequest | undefined;
+    let tunnel: net.Socket | undefined;
     const settleReject = (error: unknown): void => {
       if (settled) {
         return;
@@ -713,6 +957,9 @@ export function pinnedHttpFetch(url: URL, addresses: string[], init: RequestInit
       settled = true;
       reject(error instanceof Error ? error : new Error(String(error)));
       req?.destroy();
+      if (tunnel !== undefined && !tunnel.destroyed) {
+        tunnel.destroy();
+      }
     };
     const settleResolve = (response: Response): void => {
       if (settled) {
@@ -721,50 +968,84 @@ export function pinnedHttpFetch(url: URL, addresses: string[], init: RequestInit
       settled = true;
       resolve(response);
     };
+    const onRes = (res: http.IncomingMessage): void => {
+      handlePinnedIncoming(res, method, settleResolve, settleReject);
+    };
 
-    req = transport.request(url, options, (res) => {
-      try {
-        const status = res.statusCode ?? 0;
-        const responseHeaders = incomingToFetchHeaders(res.headers);
-        if (method === "HEAD" || httpStatusMustHaveNullBody(status)) {
-          res.resume();
-          settleResolve(
-            new Response(null, {
-              status,
-              statusText: res.statusMessage ?? "",
-              headers: responseHeaders,
-            }),
-          );
+    if (proxy === undefined) {
+      const transport = url.protocol === "https:" ? https : http;
+      const options: https.RequestOptions = {
+        method,
+        agent: false,
+        lookup: pinnedDnsLookup(addresses),
+        signal,
+        headers,
+      };
+      if (isIP(hostname) === 0) {
+        options.servername = hostname;
+      }
+      req = transport.request(url, options, onRes);
+      attachPinnedRequestGuards(req, url, settleReject);
+      req.end();
+      return;
+    }
+
+    const originIsHttps = url.protocol === "https:";
+    const originHeaders: http.OutgoingHttpHeaders = {
+      ...headers,
+      Host: hostHeaderFor(hostname, destPort, originIsHttps),
+    };
+    const startOriginRequest = (socket: net.Socket): void => {
+      req = http.request(
+        {
+          protocol: "http:",
+          hostname,
+          port: destPort,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: originHeaders,
+          signal,
+          createConnection: () => socket,
+        },
+        onRes,
+      );
+      attachPinnedRequestGuards(req, url, settleReject);
+      req.end();
+    };
+
+    const connectTarget = `${bracketAddress(pinnedIp)}:${destPort}`;
+    void proxyConnect(proxy, connectTarget, signal)
+      .then((plain) => {
+        tunnel = plain;
+        if (!originIsHttps) {
+          startOriginRequest(plain);
           return;
         }
-        const decoded = decodeHttpBody(res, responseHeaders);
-        const body = Readable.toWeb(decoded) as ReadableStream<Uint8Array>;
-        settleResolve(
-          new Response(body, {
-            status,
-            statusText: res.statusMessage ?? "",
-            headers: responseHeaders,
-          }),
+        if (signal?.aborted) {
+          settleReject(abortError());
+          return;
+        }
+        signal?.addEventListener("abort", () => settleReject(abortError()), { once: true });
+        const tlsSock = tls.connect(
+          {
+            socket: plain,
+            host: hostname,
+            servername: isIP(hostname) === 0 ? hostname : undefined,
+            ALPNProtocols: ["http/1.1"],
+            ...originTls,
+          },
+          () => {
+            if (settled) {
+              tlsSock.destroy();
+              return;
+            }
+            startOriginRequest(tlsSock);
+          },
         );
-      } catch (error) {
-        res.destroy();
-        settleReject(error);
-      }
-    });
-    req.on("error", settleReject);
-    req.on("close", () => {
-      settleReject(new Error(`Receipt URL closed before a response (${safeUrlForError(url)}).`));
-    });
-    req.on("upgrade", (_res, socket) => {
-      socket.destroy();
-      settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
-    });
-    req.on("information", (info) => {
-      if (info.statusCode === 101) {
-        settleReject(new Error(`Receipt URL attempted a protocol upgrade (${safeUrlForError(url)}).`));
-      }
-    });
-    req.end();
+        tunnel = tlsSock;
+        tlsSock.on("error", settleReject);
+      })
+      .catch(settleReject);
   });
 }
 
@@ -773,6 +1054,10 @@ export function pinnedHttpFetch(url: URL, addresses: string[], init: RequestInit
  * or body cannot hang after headers arrive. Caller AbortSignal is combined with
  * the timeout. No Harvest Authorization / Harvest-Account-Id headers are sent.
  * Default hops pin TCP to the validated addresses; injected `fetchUrl` is for tests.
+ *
+ * A hop deadline abort during a mid-body read often surfaces as ECONNRESET
+ * "aborted" rather than AbortError. `deadlineExpired` is the source of truth
+ * so the caller sees a timeout, not a generic abort.
  */
 async function fetchUrlHop<T>(
   fetchImpl: typeof fetch | undefined,
@@ -780,6 +1065,7 @@ async function fetchUrlHop<T>(
   timeoutMs: number,
   external: AbortSignal | undefined,
   lookupIps: LookupIps,
+  proxyEnv: NodeJS.ProcessEnv,
   onResponse: (response: Response) => Promise<T>,
 ): Promise<T> {
   const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
@@ -796,15 +1082,18 @@ async function fetchUrlHop<T>(
     }
   }
 
+  let deadlineExpired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   if (useTimeout) {
     timer = setTimeout(() => {
+      deadlineExpired = true;
       controller.abort();
     }, timeoutMs);
   }
 
   try {
     const addresses = await assertPublicReceiptUrl(url, lookupIps, controller.signal);
+    assertAllowedReceiptPort(url);
     const requestInit: RequestInit = {
       method: "GET",
       redirect: "manual",
@@ -816,15 +1105,18 @@ async function fetchUrlHop<T>(
     };
     const response =
       fetchImpl === undefined
-        ? await pinnedHttpFetch(url, addresses, requestInit)
+        ? await pinnedHttpFetch(url, addresses, requestInit, proxyEnv)
         : await fetchImpl(url, requestInit);
     return await onResponse(response);
   } catch (error) {
-    if (isAbortError(error)) {
-      if (external?.aborted) {
-        throw abortError();
-      }
+    if (deadlineExpired) {
       throw new Error(`Receipt URL fetch timed out after ${timeoutMs}ms (${safeUrlForError(url)}).`);
+    }
+    if (external?.aborted) {
+      throw abortError();
+    }
+    if (isAbortError(error)) {
+      throw abortError();
     }
     throw error;
   } finally {
@@ -896,6 +1188,7 @@ export async function uploadExpenseReceipt(
       signal: io.signal,
       maxBytes,
       lookupIps: io.lookupIps ?? defaultLookupIps,
+      proxyEnv: io.proxyEnv ?? process.env,
     });
     bytes = downloaded.bytes;
     filenameHint = downloaded.filenameHint;
