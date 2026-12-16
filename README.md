@@ -5,7 +5,7 @@
 Agent Plugin that connects [Harvest](https://www.getharvest.com/) through:
 
 1. **Harvest’s official remote MCP** at `https://api.harvestapp.com/mcp` (`streamable-http`) — OAuth, 35 tools.
-2. **This plugin’s `harvest-rest` stdio server** (`servers/harvest-rest`) — Harvest API v2 invoice and estimate update/delete, messages, payments, user billable/cost rates, invoice item categories, project assignment hourly rates, and expense receipt upload/delete. **One** stdio REST entrypoint.
+2. **This plugin’s `harvest-rest` stdio server** (`servers/harvest-rest`) — Harvest API v2 invoice and estimate update/delete, messages, payments, user get/update, user billable/cost rates, invoice item categories, project assignment hourly rates, and expense receipt upload/delete. **One** stdio REST entrypoint.
 
 This is community packaging by M2 AV Consulting, LLC. It is **not** an official Harvest Inc listing.
 
@@ -13,7 +13,7 @@ This is community packaging by M2 AV Consulting, LLC. It is **not** an official 
 
 1. Install this plugin (Marketplace, cursor.directory, or local `~/.cursor/plugins/local/harvest-mcp`).
 2. Complete Harvest **OAuth** when the host prompts you for the official remote MCP. Do not paste personal access tokens into chat or into this repo.
-3. For **harvest-rest** (invoices, estimates, rates, expense receipts), set these environment variables on the host (inherited by the stdio server). Do not put secrets in `mcp.json` (that file is public package data):
+3. For **harvest-rest** (invoices, estimates, users, rates, expense receipts), set these environment variables on the host (inherited by the stdio server). Do not put secrets in `mcp.json` (that file is public package data):
 
    - `HARVEST_ACCESS_TOKEN` — Harvest personal access token or OAuth access token
    - `HARVEST_ACCOUNT_ID` — numeric Harvest account ID
@@ -53,6 +53,7 @@ Plugin `mcp.json` uses Agent Plugins schema (`streamable-http` + `stdio`).
 - `EstimateMessage = { id, event_type, recipients, subject, body }`
 - `InvoicePayment = { id, amount, paid_at, paid_date, notes }`
 - `BillableRate = { id, amount, start_date, end_date }`
+- `HarvestUser` (harvest-rest get/update): `{ id, first_name, last_name, email, telephone, timezone, is_contractor, is_active, weekly_capacity, roles }`
 - `UserAssignment` (harvest-rest PATCH / API v2): `{ id, project, user, use_default_rates, hourly_rate }`
 - Official MCP `list_project_assignments` uses `{ uses_default_rate, billable_rate }` — same meaning, different field names. Do not send the official shape on `update_project_user_assignment`.
 
@@ -98,6 +99,8 @@ Invoices: `list_invoices`, `get_invoice`, `create_invoice`, `create_invoice_from
 | `create_invoice_payment` | `POST /v2/invoices/{INVOICE_ID}/payments` (notes preserved verbatim) |
 | `delete_invoice_payment` | `DELETE /v2/invoices/{INVOICE_ID}/payments/{PAYMENT_ID}` |
 | `list_contacts` | `GET /v2/contacts` (recipient lookup only) |
+| `get_user` | `GET /v2/users/{USER_ID}` |
+| `update_user` | `PATCH /v2/users/{USER_ID}` (name/email/timezone/roles; no access_roles or rates) |
 | `list_user_billable_rates` | `GET /v2/users/{USER_ID}/billable_rates` |
 | `get_user_billable_rate` | `GET /v2/users/{USER_ID}/billable_rates/{BILLABLE_RATE_ID}` |
 | `create_user_billable_rate` | `POST /v2/users/{USER_ID}/billable_rates` |
@@ -127,7 +130,7 @@ See `skills/use-harvest-mcp/SKILL.md` and `servers/harvest-rest/COS-RUNBOOK.md`.
 
 | | |
 | --- | --- |
-| **Is** | Official Harvest MCP URL + one REST stdio server for documented API v2 invoice, estimate, rate, item-category, and expense-receipt gaps |
+| **Is** | Official Harvest MCP URL + one REST stdio server for documented API v2 invoice, estimate, user, rate, item-category, and expense-receipt gaps |
 | **Isn’t** | A Cursor Marketplace “official Harvest” listing by Harvest Inc |
 | **Isn’t** | A full Harvest REST reimplementation (timers, projects, and expense CRUD stay on the official MCP; receipt attach is on harvest-rest) |
 | **Isn’t** | Company-specific invoicing procedures or private client data |

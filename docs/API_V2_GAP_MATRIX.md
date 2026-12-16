@@ -280,9 +280,9 @@ Official MCP has no estimate tools. harvest-rest covers list/get/create/update/d
 | --- | --- | --- | --- | --- | --- |
 | GET | `/v2/users` | — | `list_users` | P2 | done (MCP) |
 | GET | `/v2/users/me` | — | — | P2 | todo |
-| GET | `/v2/users/{USER_ID}` | — | — | P2 | todo |
+| GET | `/v2/users/{USER_ID}` | `get_user` | — | P2 | done (REST) |
 | POST | `/v2/users` | — | — | P2 | todo |
-| PATCH | `/v2/users/{USER_ID}` | — | — | P2 | todo |
+| PATCH | `/v2/users/{USER_ID}` | `update_user` (name/email/timezone/roles; no access_roles, permissions, or rates) | — | P2 | done (REST, partial) |
 | DELETE | `/v2/users/{USER_ID}` | — | — | P2 | todo |
 | GET | `/v2/users/{USER_ID}/billable_rates` | `list_user_billable_rates` | — | P0 rates | done (REST) |
 | GET | `/v2/users/{USER_ID}/billable_rates/{ID}` | `get_user_billable_rate` | — | P0 rates | done (REST) |
@@ -374,7 +374,8 @@ Official MCP also has `submit_feedback` (not a v2 REST resource).
 - [ ] Expense approve/withdraw (beta)
 - [ ] Project `starts_on`/`ends_on` (and other official-MCP project field gaps: milestones, tags) if `update_project` does not pass them through
 - [ ] PTO (assignments, allocations, calendars, balances, types, requests, schedules)
-- [ ] Roles, user teammates, `GET /v2/users/me`
+- [x] User retrieve (`get_user`) and PATCH (`update_user`) without access_roles / billing rates
+- [ ] Roles, user teammates, `GET /v2/users/me`, user create/delete, `update_user` access_roles / rates
 - [ ] Remaining MCP CRUD gaps: delete client/project/task/expense; get-by-id; time-entry `external_reference` delete
 - [ ] Contacts get/create/update/delete
 - [ ] Expense reports + uninvoiced report (respect 100/15min)

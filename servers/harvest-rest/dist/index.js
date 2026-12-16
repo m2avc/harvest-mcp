@@ -21434,7 +21434,7 @@ var StdioServerTransport = class {
 // ../../package.json
 var package_default = {
   name: "m2avc-harvest-mcp",
-  version: "0.5.1",
+  version: "0.6.0",
   private: true,
   description: "Marketplace plugin semver \u2014 single source of truth for harvest-rest User-Agent (m2avc-harvest-mcp/<semver> (mn@m2avc.com)). Keep plugin.json and servers/harvest-rest/package.json versions equal. Never put tokens here."
 };
@@ -23723,6 +23723,74 @@ async function deleteExpenseReceipt(client, expenseId) {
   return { expense_id: expenseId, receipt: null };
 }
 
+// src/tools/users.ts
+var UPDATE_USER_KEYS = [
+  "first_name",
+  "last_name",
+  "email",
+  "telephone",
+  "timezone",
+  "has_access_to_all_future_projects",
+  "is_contractor",
+  "is_active",
+  "weekly_capacity",
+  "roles"
+];
+var getUserInputSchema = external_exports.object({
+  user_id: external_exports.coerce.number().int().positive()
+}).strict();
+var updateUserFieldsSchema = external_exports.object({
+  user_id: external_exports.coerce.number().int().positive(),
+  first_name: external_exports.string().trim().min(1).optional(),
+  last_name: external_exports.string().trim().min(1).optional(),
+  email: external_exports.string().trim().email().optional(),
+  telephone: external_exports.string().trim().optional(),
+  timezone: external_exports.string().trim().optional(),
+  has_access_to_all_future_projects: external_exports.boolean().optional(),
+  is_contractor: external_exports.boolean().optional(),
+  is_active: external_exports.boolean().optional(),
+  weekly_capacity: external_exports.coerce.number().int().nonnegative().optional(),
+  roles: external_exports.array(external_exports.string().trim().min(1)).optional()
+}).strict();
+var EMPTY_UPDATE_USER_MESSAGE = "Provide at least one field to update: first_name, last_name, email, telephone, timezone, has_access_to_all_future_projects, is_contractor, is_active, weekly_capacity, or roles";
+var updateUserInputSchema = updateUserFieldsSchema.superRefine((value, ctx) => {
+  if (!hasUpdatableUserField(value)) {
+    ctx.addIssue({
+      code: external_exports.ZodIssueCode.custom,
+      message: EMPTY_UPDATE_USER_MESSAGE
+    });
+  }
+});
+function hasUpdatableUserField(input) {
+  return UPDATE_USER_KEYS.some((key) => input[key] !== void 0);
+}
+function buildUpdateUserBody(input) {
+  const body = {};
+  for (const key of UPDATE_USER_KEYS) {
+    const value = input[key];
+    if (value !== void 0) {
+      body[key] = value;
+    }
+  }
+  if (Object.keys(body).length === 0) {
+    throw new HarvestConfigError(EMPTY_UPDATE_USER_MESSAGE);
+  }
+  return body;
+}
+async function getUser(client, input) {
+  return client.request({
+    method: "GET",
+    path: `/users/${input.user_id}`
+  });
+}
+async function updateUser(client, input) {
+  return client.request({
+    method: "PATCH",
+    path: `/users/${input.user_id}`,
+    body: buildUpdateUserBody(input)
+  });
+}
+
 // src/tools/user-assignments.ts
 var updateProjectUserAssignmentInputSchema = external_exports.object({
   project_id: external_exports.coerce.number().int().positive(),
@@ -23876,6 +23944,24 @@ function registerHarvestRestTools(server, client) {
       inputSchema: listContactsInputSchema
     },
     async (args, extra) => runTool(() => listContacts(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "get_user",
+    {
+      title: "Get user",
+      description: "GET /v2/users/{USER_ID}. Retrieve one user so callers can confirm before/after update_user. Official remote MCP exposes list_users only, not retrieve-by-id.",
+      inputSchema: getUserInputSchema
+    },
+    async (args, extra) => runTool(() => getUser(toolClient(client, extra), args))
+  );
+  server.registerTool(
+    "update_user",
+    {
+      title: "Update user",
+      description: "PATCH /v2/users/{USER_ID}. Update first_name, last_name, email, telephone, timezone, has_access_to_all_future_projects, is_contractor, is_active, weekly_capacity, or roles. Omitted fields are left unchanged. Requires at least one updatable field. Does not change access_roles, permissions, billable rates, or cost rates. Administrator only. Official remote MCP does not expose this.",
+      inputSchema: updateUserFieldsSchema
+    },
+    async (args, extra) => runTool(() => updateUser(toolClient(client, extra), updateUserInputSchema.parse(args)))
   );
   server.registerTool(
     "list_user_billable_rates",

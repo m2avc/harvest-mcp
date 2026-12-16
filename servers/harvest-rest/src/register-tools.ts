@@ -74,6 +74,13 @@ import {
   uploadExpenseReceiptInputSchema,
 } from "./tools/expense-receipts.js";
 import {
+  getUser,
+  getUserInputSchema,
+  updateUser,
+  updateUserFieldsSchema,
+  updateUserInputSchema,
+} from "./tools/users.js";
+import {
   updateProjectUserAssignment,
   updateProjectUserAssignmentInputSchema,
 } from "./tools/user-assignments.js";
@@ -89,6 +96,8 @@ export const REST_TOOL_NAMES = [
   "create_invoice_payment",
   "delete_invoice_payment",
   "list_contacts",
+  "get_user",
+  "update_user",
   "list_user_billable_rates",
   "get_user_billable_rate",
   "create_user_billable_rate",
@@ -128,7 +137,7 @@ function toolClient(client: HarvestClient, extra: { signal: AbortSignal }): Harv
 /**
  * Registers Harvest REST v2 tools that the official remote MCP does not expose.
  * Invoice + rates + invoice item categories + estimates (including write/messages)
- * + expense receipt multipart upload/delete.
+ * + expense receipt multipart upload/delete + user get/update.
  * Do not add a second stdio server.
  */
 export function registerHarvestRestTools(server: McpServer, client: HarvestClient): void {
@@ -239,6 +248,28 @@ export function registerHarvestRestTools(server: McpServer, client: HarvestClien
       inputSchema: listContactsInputSchema,
     },
     async (args, extra) => runTool(() => listContacts(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "get_user",
+    {
+      title: "Get user",
+      description:
+        "GET /v2/users/{USER_ID}. Retrieve one user so callers can confirm before/after update_user. Official remote MCP exposes list_users only, not retrieve-by-id.",
+      inputSchema: getUserInputSchema,
+    },
+    async (args, extra) => runTool(() => getUser(toolClient(client, extra), args)),
+  );
+
+  server.registerTool(
+    "update_user",
+    {
+      title: "Update user",
+      description:
+        "PATCH /v2/users/{USER_ID}. Update first_name, last_name, email, telephone, timezone, has_access_to_all_future_projects, is_contractor, is_active, weekly_capacity, or roles. Omitted fields are left unchanged. Requires at least one updatable field. Does not change access_roles, permissions, billable rates, or cost rates. Administrator only. Official remote MCP does not expose this.",
+      inputSchema: updateUserFieldsSchema,
+    },
+    async (args, extra) => runTool(() => updateUser(toolClient(client, extra), updateUserInputSchema.parse(args))),
   );
 
   server.registerTool(
