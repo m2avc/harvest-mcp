@@ -23736,11 +23736,13 @@ var UPDATE_USER_KEYS = [
   "weekly_capacity",
   "roles"
 ];
+var userIdSchema = external_exports.union([external_exports.number(), external_exports.string().regex(/^[1-9]\d*$/)]).pipe(external_exports.coerce.number().int().positive());
+var weeklyCapacitySchema = external_exports.union([external_exports.number(), external_exports.string().regex(/^\d+$/)]).pipe(external_exports.coerce.number().int().nonnegative());
 var getUserInputSchema = external_exports.object({
-  user_id: external_exports.coerce.number().int().positive()
+  user_id: userIdSchema
 }).strict();
 var updateUserFieldsSchema = external_exports.object({
-  user_id: external_exports.coerce.number().int().positive(),
+  user_id: userIdSchema,
   first_name: external_exports.string().trim().min(1).optional(),
   last_name: external_exports.string().trim().min(1).optional(),
   email: external_exports.string().trim().email().optional(),
@@ -23749,7 +23751,7 @@ var updateUserFieldsSchema = external_exports.object({
   has_access_to_all_future_projects: external_exports.boolean().optional(),
   is_contractor: external_exports.boolean().optional(),
   is_active: external_exports.boolean().optional(),
-  weekly_capacity: external_exports.coerce.number().int().nonnegative().optional(),
+  weekly_capacity: weeklyCapacitySchema.optional(),
   roles: external_exports.array(external_exports.string().trim().min(1)).optional()
 }).strict();
 var EMPTY_UPDATE_USER_MESSAGE = "Provide at least one field to update: first_name, last_name, email, telephone, timezone, has_access_to_all_future_projects, is_contractor, is_active, weekly_capacity, or roles";

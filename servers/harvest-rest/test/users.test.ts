@@ -45,6 +45,14 @@ describe("get_user", () => {
     assert.equal(getUserInputSchema.safeParse({ user_id: -1 }).success, false);
     assert.equal(getUserInputSchema.safeParse({ user_id: 3230547 }).success, true);
   });
+
+  it("rejects nonnumeric user_id values that coerce would turn into numbers", () => {
+    assert.equal(getUserInputSchema.safeParse({ user_id: true }).success, false);
+    assert.equal(getUserInputSchema.safeParse({ user_id: false }).success, false);
+    assert.equal(getUserInputSchema.safeParse({ user_id: null }).success, false);
+    assert.equal(getUserInputSchema.safeParse({ user_id: "" }).success, false);
+    assert.equal(getUserInputSchema.parse({ user_id: "3230547" }).user_id, 3230547);
+  });
 });
 
 describe("update_user", () => {
@@ -126,6 +134,17 @@ describe("update_user", () => {
 
     const trimmed = updateUserInputSchema.parse({ user_id: 1, first_name: "  Alex  ", last_name: "  Kim  " });
     assert.deepEqual(buildUpdateUserBody(trimmed), { first_name: "Alex", last_name: "Kim" });
+  });
+
+  it("rejects nonnumeric weekly_capacity that coerce would turn into 0, and keeps explicit 0", () => {
+    assert.equal(updateUserInputSchema.safeParse({ user_id: 1, weekly_capacity: false }).success, false);
+    assert.equal(updateUserInputSchema.safeParse({ user_id: 1, weekly_capacity: null }).success, false);
+    assert.equal(updateUserInputSchema.safeParse({ user_id: 1, weekly_capacity: "" }).success, false);
+    assert.equal(updateUserInputSchema.safeParse({ user_id: 1, weekly_capacity: true }).success, false);
+    const zero = updateUserInputSchema.parse({ user_id: 1, weekly_capacity: 0 });
+    assert.deepEqual(buildUpdateUserBody(zero), { weekly_capacity: 0 });
+    const fromString = updateUserInputSchema.parse({ user_id: 1, weekly_capacity: "144000" });
+    assert.deepEqual(buildUpdateUserBody(fromString), { weekly_capacity: 144000 });
   });
 
   it("rejects a bad email", () => {

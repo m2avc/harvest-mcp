@@ -16,9 +16,19 @@ const UPDATE_USER_KEYS = [
   "roles",
 ] as const;
 
+/** Number or digit string only — booleans, null, and "" must not coerce into ids. */
+const userIdSchema = z
+  .union([z.number(), z.string().regex(/^[1-9]\d*$/)])
+  .pipe(z.coerce.number().int().positive());
+
+/** Explicit 0 is valid capacity; false/null/"" must not become 0 via coercion. */
+const weeklyCapacitySchema = z
+  .union([z.number(), z.string().regex(/^\d+$/)])
+  .pipe(z.coerce.number().int().nonnegative());
+
 export const getUserInputSchema = z
   .object({
-    user_id: z.coerce.number().int().positive(),
+    user_id: userIdSchema,
   })
   .strict();
 
@@ -28,7 +38,7 @@ export const getUserInputSchema = z
  */
 export const updateUserFieldsSchema = z
   .object({
-    user_id: z.coerce.number().int().positive(),
+    user_id: userIdSchema,
     first_name: z.string().trim().min(1).optional(),
     last_name: z.string().trim().min(1).optional(),
     email: z.string().trim().email().optional(),
@@ -37,7 +47,7 @@ export const updateUserFieldsSchema = z
     has_access_to_all_future_projects: z.boolean().optional(),
     is_contractor: z.boolean().optional(),
     is_active: z.boolean().optional(),
-    weekly_capacity: z.coerce.number().int().nonnegative().optional(),
+    weekly_capacity: weeklyCapacitySchema.optional(),
     roles: z.array(z.string().trim().min(1)).optional(),
   })
   .strict();
