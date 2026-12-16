@@ -68,6 +68,25 @@ describe("harvest-rest MCP server", () => {
 
       const deleteReceiptTool = listed.tools.find((tool) => tool.name === "delete_expense_receipt");
       assert.ok(deleteReceiptTool?.inputSchema?.properties && "confirm" in deleteReceiptTool.inputSchema.properties);
+
+      const getUserTool = listed.tools.find((tool) => tool.name === "get_user");
+      assert.equal(getUserTool?.inputSchema?.type, "object");
+      assert.ok(getUserTool?.inputSchema?.properties && "user_id" in getUserTool.inputSchema.properties);
+
+      const updateUserTool = listed.tools.find((tool) => tool.name === "update_user");
+      assert.equal(updateUserTool?.inputSchema?.type, "object");
+      assert.ok(updateUserTool?.inputSchema?.properties && "user_id" in updateUserTool.inputSchema.properties);
+      assert.ok(updateUserTool?.inputSchema?.properties && "first_name" in updateUserTool.inputSchema.properties);
+      assert.ok(updateUserTool?.inputSchema?.properties && "last_name" in updateUserTool.inputSchema.properties);
+      assert.ok(updateUserTool?.inputSchema?.properties && "email" in updateUserTool.inputSchema.properties);
+      assert.equal(
+        updateUserTool?.inputSchema?.properties && "access_roles" in updateUserTool.inputSchema.properties,
+        false,
+      );
+      assert.equal(
+        updateUserTool?.inputSchema?.properties && "default_hourly_rate" in updateUserTool.inputSchema.properties,
+        false,
+      );
     } finally {
       await mcpClient.close();
       await server.close();
@@ -131,6 +150,39 @@ describe("harvest-rest MCP server", () => {
           file_path: "/tmp/a.jpg",
           url: "https://example.com/a.jpg",
         },
+      });
+      assert.equal(blocked.isError, true);
+      assert.equal(recorded.length, 0);
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
+  });
+
+  it("rejects update_user with no updatable fields", async () => {
+    const recorded: Array<{ url: string; bodyJson: unknown }> = [];
+    const { mcpClient, server } = await connectHarvestRest(recordingFetch(recorded));
+    try {
+      const blocked = await mcpClient.callTool({
+        name: "update_user",
+        arguments: { user_id: 3230547 },
+      });
+      assert.equal(blocked.isError, true);
+      assert.match(JSON.stringify(blocked.content), /at least one field to update/);
+      assert.equal(recorded.length, 0);
+    } finally {
+      await mcpClient.close();
+      await server.close();
+    }
+  });
+
+  it("rejects update_user with a bad email before calling Harvest", async () => {
+    const recorded: Array<{ url: string; bodyJson: unknown }> = [];
+    const { mcpClient, server } = await connectHarvestRest(recordingFetch(recorded));
+    try {
+      const blocked = await mcpClient.callTool({
+        name: "update_user",
+        arguments: { user_id: 3230547, email: "not-an-email" },
       });
       assert.equal(blocked.isError, true);
       assert.equal(recorded.length, 0);

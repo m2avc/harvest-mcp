@@ -29,6 +29,8 @@ describe("REST tool catalog", () => {
       "create_invoice_payment",
       "delete_invoice_payment",
       "list_contacts",
+      "get_user",
+      "update_user",
       "list_user_billable_rates",
       "get_user_billable_rate",
       "create_user_billable_rate",

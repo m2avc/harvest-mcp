@@ -9,6 +9,33 @@ Version fields that must stay equal: root `package.json`, `plugin.json`, and
 
 Do not put tokens, Account IDs, person names, or exact live rates in this file.
 
+## [0.6.0] - 2026-12-16
+
+User retrieve/update on `harvest-rest`. Official remote MCP is unchanged
+(`list_users` only; no retrieve-by-id or PATCH). Do **not** treat this version
+bump as a Marketplace publish.
+
+### harvest-rest tools
+
+- `get_user` (`GET /v2/users/{USER_ID}`) so callers can confirm before/after
+- `update_user` (`PATCH /v2/users/{USER_ID}`)
+  - Required `user_id`; at least one updatable field
+  - Optional, sent only when supplied: `first_name`, `last_name`, `email`,
+    `telephone`, `timezone`, `has_access_to_all_future_projects`,
+    `is_contractor`, `is_active`, `weekly_capacity` (seconds), `roles`
+  - Trimmed strings; empty `first_name`/`last_name` rejected; email shape
+    validated
+  - Does **not** expose `access_roles`, permissions, `default_hourly_rate`, or
+    `cost_rate`
+  - Administrator only (Harvest `403`/`404`/`422` surfaced by the client)
+
+### Docs
+
+- Default User-Agent `m2avc-harvest-mcp/0.6.0 (mn@m2avc.com)` from root
+  `package.json`
+- `REST_TOOL_NAMES` is 32. CoS live smoke: read user, PATCH a throwaway
+  `first_name`, restore the original, prove cleanup with `get_user`
+
 ## [0.5.1] - 2026-12-11
 
 URL receipt-upload follow-ups from CodeRabbit on #20. Official remote MCP is

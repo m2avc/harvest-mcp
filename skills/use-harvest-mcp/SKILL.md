@@ -32,6 +32,7 @@ Organize work around what tools return (do not invent values):
 - `Estimate = { id, client, state, line_items, amounts, client_key }`
 - `EstimateMessage = { id, event_type, recipients, subject, body }`
 - `InvoicePayment = { id, amount, paid_at, paid_date, notes }`
+- `HarvestUser` (harvest-rest get/update): `{ id, first_name, last_name, email, telephone, timezone, is_contractor, is_active, weekly_capacity, roles }`
 - `BillableRate = { id, amount, start_date, end_date }`
 - `UserAssignment` (harvest-rest / API v2 PATCH): `{ id, use_default_rates, hourly_rate }`
 - Official MCP assignment read (`list_project_assignments`): `{ uses_default_rate, billable_rate }` — same meaning, different names. Do not send the official shape on `update_project_user_assignment`.
@@ -144,6 +145,8 @@ Skill: `harvest-projects-clients-tasks`
 | `assign_user_to_project` | Assign a user (`project_id` + `user_id` only — **no rate fields**) |
 | `unassign_user_from_project` | Remove a user from a project |
 
+Retrieve-by-id and PATCH live on harvest-rest (`get_user`, `update_user`). Official MCP cannot rename a user.
+
 Skills: `harvest-projects-clients-tasks`, `harvest-rates-and-assignments`
 
 ### Expenses (5)
@@ -185,6 +188,8 @@ Skill: `harvest-invoices`
 | `create_invoice_payment` | Record a payment; **preserve `notes` verbatim**; `send_thank_you` gated by `DANGEROUS_SEND` |
 | `delete_invoice_payment` | Delete a payment (`confirm=true`) |
 | `list_contacts` | Resolve recipient name/email (`client_id` filter) |
+| `get_user` | GET one user (`GET /v2/users/{USER_ID}`; official MCP has list only) |
+| `update_user` | PATCH user name/email/timezone/roles (`confirm` the change; no access_roles or rates; Administrator only) |
 | `list_user_billable_rates` | GET user default billable rates |
 | `get_user_billable_rate` | GET one billable rate (API v2 supports retrieve) |
 | `create_user_billable_rate` | POST a user billable rate |
@@ -206,7 +211,7 @@ Skill: `harvest-invoices`
 | `upload_expense_receipt` | PATCH multipart `receipt` (`file_path` **or** `url`; magic-byte sniff; 8 MB cap) |
 | `delete_expense_receipt` | PATCH `delete_receipt=true` (`confirm=true`) |
 
-These rate, category, invoice, estimate, and expense-receipt tools live on the **same** `servers/harvest-rest` stdio server. Do not add a second stdio server.
+These rate, category, invoice, estimate, user, and expense-receipt tools live on the **same** `servers/harvest-rest` stdio server. Do not add a second stdio server.
 
 ## Known gaps
 
@@ -226,5 +231,5 @@ Harvest API v2 requires `User-Agent` = integration name + author contact ([Overv
 - Claim an invoice or estimate was sent, emailed, or paid without a successful tool result
 - Rewrite payment `notes` (pass the user’s text character-for-character)
 - Fabricate time, expense, invoice, or estimate data when a tool fails
-- Thin coverage — prefer the mapped official tool for timers/projects/expenses, and `harvest-rest` for invoice/estimate mutations and rate tools listed above
+- Thin coverage — prefer the mapped official tool for timers/projects/expenses, and `harvest-rest` for invoice/estimate mutations, user get/update, and rate tools listed above
 - Add a second stdio REST server — extend `servers/harvest-rest` instead

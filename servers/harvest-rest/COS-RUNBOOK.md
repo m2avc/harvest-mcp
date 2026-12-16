@@ -88,7 +88,7 @@ cd servers/harvest-rest && npm test
    - Cursor Settings → MCP → `harvest-rest` → environment: `HARVEST_ACCESS_TOKEN`, `HARVEST_ACCOUNT_ID`, `HARVEST_USER_AGENT`
    - or a **user-local** `~/.cursor/mcp.json` (never commit) with the same `env` keys and `command`/`args` pointing at this repo’s `servers/harvest-rest/dist/index.js`
    - or launch Cursor from a shell that already exported those variables (host may inherit them)
-5. Confirm **one** `harvest-rest` server (not a second stdio package). Tools must include all **30** names in `REST_TOOL_NAMES` (P0 invoice/rates + P1 cost rates/categories + P2 estimates including write/messages + expense receipt upload/delete).
+5. Confirm **one** `harvest-rest` server (not a second stdio package). Tools must include all **32** names in `REST_TOOL_NAMES` (P0 invoice/rates + P1 cost rates/categories + P2 estimates including write/messages + expense receipt upload/delete + user get/update).
 
 Leave `DANGEROUS_SEND` unset. If it was previously set in Cursor MCP env, remove it and reload MCP before smoke.
 
@@ -110,9 +110,9 @@ These fail for different reasons. Do not treat a tool error as “the server is 
 
 ## Pre-publish live smoke matrix
 
-**Source of truth for Marketplace republish of 0.5.0 (not a publish).** Harvest CoS must prove every harvest-rest tool that is safe without **Mike GO**. Run tools **through harvest-rest MCP in Cursor**, not only raw REST/curl or `npm test`.
+**Source of truth for Marketplace republish of 0.6.0 (not a publish).** Harvest CoS must prove every harvest-rest tool that is safe without **Mike GO**. Run tools **through harvest-rest MCP in Cursor**, not only raw REST/curl or `npm test`.
 
-`REST_TOOL_NAMES` is 30 tools. Each row is one of:
+`REST_TOOL_NAMES` is 32 tools. Each row is one of:
 
 | Tag | Meaning |
 | --- | --- |
@@ -133,13 +133,13 @@ Automated `test/e2e-live.test.ts` remains a **subset** (throwaway `update_invoic
 
 | Count | Tag |
 | ---: | --- |
-| 24 | Required live |
+| 26 | Required live |
 | 4 | Optional live |
 | 2 | Unit-only (gated) |
 
 `create_invoice_message` and `create_estimate_message` send/email paths stay **Unit-only (gated)** even though the same tools’ non-send events are Required live when a matching-state throwaway exists.
 
-### Matrix (all 30)
+### Matrix (all 32)
 
 | Tool | Tag | Live bar |
 | --- | --- | --- |
@@ -153,6 +153,8 @@ Automated `test/e2e-live.test.ts` remains a **subset** (throwaway `update_invoic
 | `create_invoice_payment` | Required live | Notes verbatim; `send_thank_you=false` |
 | `delete_invoice_payment` | Required live | Cleanup (`confirm=true`) |
 | `list_contacts` | Required live | Filter by the M2 internal `client_id` |
+| `get_user` | Required live | Operator-supplied `user_id`; first name only in chat |
+| `update_user` | Required live | PATCH a throwaway `first_name`, then restore the original; prove cleanup with `get_user`. Do not change email, `is_active`, rates, or access_roles. |
 | `list_user_billable_rates` | Required live | Operator-supplied `user_id`; report current (`end_date` null) amount as returned |
 | `get_user_billable_rate` | Required live | Id from the list just returned |
 | `create_user_billable_rate` | Unit-only (gated) | Mike-confirm procedure only |
@@ -194,6 +196,37 @@ Replace every `0` with an id you just resolved. Do not invent ids.
 ```
 
 Pass: `200` contact list (may be empty).
+
+**Users (get + reversible name PATCH)**
+
+Resolve `user_id` from official `list_users` (operator-supplied). First name only in chat. Do not publish last names, emails, or rates.
+
+```json
+{
+  "name": "get_user",
+  "arguments": { "user_id": 0 }
+}
+```
+
+Pass: `200` user JSON. Record the returned `first_name` locally so you can restore it.
+
+```json
+{
+  "name": "update_user",
+  "arguments": { "user_id": 0, "first_name": "COS" }
+}
+```
+
+Pass: response `first_name` is `COS`. Then `get_user` again and confirm. Restore the original:
+
+```json
+{
+  "name": "update_user",
+  "arguments": { "user_id": 0, "first_name": "ORIGINAL" }
+}
+```
+
+Replace `ORIGINAL` with the `first_name` from the first `get_user`. Final `get_user` must match that original. Cleanup is proven only when that last read matches. Do **not** change `last_name`, `email`, `is_active`, `weekly_capacity`, or `roles` in default smoke. A no-op PATCH of the same original `first_name` is an acceptable substitute if you skip the throwaway rename, but still call `get_user` before and after.
 
 **Throwaway draft — invoice reads + non-send mutations**
 
